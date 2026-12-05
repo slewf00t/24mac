@@ -135,6 +135,10 @@ struct UpdateInfo: Decodable {
     let sha256: String
     let size: Int64?
     let signature: String?
+    /// Fingerprint of the release's engine (Updates.engineID); nil in releases before 0.2.1.
+    let engine: String?
+    /// True when the update changes only the app, so the game needs no rebuild.
+    var appOnly: Bool { engine != nil && engine == Updates.engineBuilt && engine == Updates.installedEngine }
 
     static let publicKey = "K6TLy/CW5OhIHeXCpgIZokb5w6Ld2xsxeOWCoQJ3aRU="
     var isSigned: Bool {
@@ -180,6 +184,44 @@ enum Updates {
             if p != q { return p > q }
         }
         return false
+    }
+    /// Fingerprint of the engine (engine/ and the source archives in source/; not the app, not the docs).
+    /// make-release.sh computes the same value for latest.json's "engine". When the engine that built the
+    /// game (.engine-built) is the one installed, an update was app-only and the game needs no rebuild.
+    static func engineID() -> String? {
+        let fm = FileManager.default
+        var files: [String] = []
+        if let e = fm.enumerator(atPath: Kit.path("engine")) {
+            while let rel = e.nextObject() as? String {
+                if (rel as NSString).lastPathComponent.hasPrefix(".") { e.skipDescendants(); continue } // .DS_Store etc.
+                if (e.fileAttributes?[.type] as? FileAttributeType) == .typeRegular { files.append("engine/" + rel) }
+            }
+        }
+        guard !files.isEmpty else { return nil }
+        for name in (try? fm.contentsOfDirectory(atPath: Kit.path("source"))) ?? [] where !name.hasSuffix(".txt") && !name.hasPrefix(".") {
+            if let a = try? fm.attributesOfItem(atPath: Kit.path("source/" + name)),
+               (a[.type] as? FileAttributeType) == .typeRegular { files.append("source/" + name) }
+        }
+        files.sort { Array($0.utf8).lexicographicallyPrecedes(Array($1.utf8)) }
+        var list = ""
+        for f in files {
+            guard let h = sha256(of: URL(fileURLWithPath: Kit.path(f))) else { return nil }
+            list += "\(f) \(h)\n"
+        }
+        return SHA256.hash(data: Data(list.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    /// engineID() of the installed kit, computed once (the engine only changes through an update, which relaunches).
+    static let installedEngine: String? = engineID()
+    /// The engine of 24mac 0.2, the last version that didn't record .engine-built.
+    static let engineID_0_2 = "58a172cdf40f1d1f3d2d0071e954adab15ea990d29d8dbc5a4a0ef5465e5374a"
+    static var engineBuiltFile: String { Kit.path(".engine-built") }
+    /// The engine the current game build was made with.
+    static var engineBuilt: String? {
+        if let s = try? String(contentsOfFile: engineBuiltFile, encoding: .utf8) {
+            return s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // built by 24mac 0.2, which had only its own engine
+        return Kit.isBuilt ? engineID_0_2 : nil
     }
     static var stagingDir: String { Kit.path(".update") }
     static var rebuildMarker: String { Kit.path(".update-rebuild") }
@@ -379,7 +421,16 @@ final class Model: ObservableObject {
                 screen = .ready
                 if FileManager.default.fileExists(atPath: Updates.rebuildMarker) && !autoRebuildTried && !gameIsRunning() {
                     autoRebuildTried = true
-                    startUpdateRebuild(game: g)
+                    if let built = Updates.engineBuilt, built == Updates.engineID() {
+                        // app-only update: the game was already built with this engine
+                        try? FileManager.default.removeItem(atPath: Updates.rebuildMarker)
+                        try? FileManager.default.removeItem(atPath: Updates.stagingDir)
+                        try? built.write(toFile: Updates.engineBuiltFile, atomically: true, encoding: .utf8)
+                        updatedTo = Kit.version
+                        justFinished = true
+                    } else {
+                        startUpdateRebuild(game: g)
+                    }
                 }
             } else {
                 screen = .gameMissing(g)
@@ -530,6 +581,7 @@ final class Model: ObservableObject {
         outputBuffer = ""
         setupProc = nil
         if status == 0 && Kit.isBuilt {
+            if let id = Updates.engineID() { try? id.write(toFile: Updates.engineBuiltFile, atomically: true, encoding: .utf8) }
             try? FileManager.default.removeItem(atPath: Updates.rebuildMarker)
             try? FileManager.default.removeItem(atPath: Updates.stagingDir)
             if updateRebuild { updatedTo = Kit.version }
@@ -754,6 +806,47 @@ final class Model: ObservableObject {
         NSWorkspace.shared.open(URL(fileURLWithPath: Kit.logsDir))
     }
 
+    /// Opens a pre-filled GitHub bug report (form .github/ISSUE_TEMPLATE/bug_report.yml) and shows the newest
+    /// log in Finder, to be dragged into the report. Nothing is sent by 24mac itself.
+    func reportProblem() {
+        guard let repo = Updates.source else {
+            alert("Bug reports aren't set up in this copy of 24mac.", "")
+            return
+        }
+        func sysctl(_ name: String) -> String {
+            var size = 0
+            guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "" }
+            var buf = [CChar](repeating: 0, count: size)
+            guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return "" }
+            return String(cString: buf)
+        }
+        var mem: UInt64 = 0
+        var memSize = MemoryLayout<UInt64>.size
+        sysctlbyname("hw.memsize", &mem, &memSize, nil, 0)
+        let mac = "\(sysctl("hw.model")), \(sysctl("machdep.cpu.brand_string")), \(mem >> 30) GB"
+        let mode = ((try? String(contentsOfFile: Kit.path(".engine-mode"), encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var c = URLComponents(string: "https://github.com/\(repo)/issues/new")!
+        c.queryItems = [
+            URLQueryItem(name: "template", value: "bug_report.yml"),
+            URLQueryItem(name: "version", value: Kit.version),
+            URLQueryItem(name: "mac", value: mac),
+            URLQueryItem(name: "macos", value: ProcessInfo.processInfo.operatingSystemVersionString),
+            URLQueryItem(name: "engine", value: mode.isEmpty ? "unknown" : mode),
+        ]
+        if let url = c.url { NSWorkspace.shared.open(url) }
+        // the newest game log, selected in Finder
+        let dir = URL(fileURLWithPath: Kit.logsDir)
+        let logs = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("run-") }
+        let newest = logs.max { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da < db
+        }
+        if let newest { NSWorkspace.shared.activateFileViewerSelecting([newest]) } else { openLogs() }
+    }
+
     func showSetupLog() {
         if FileManager.default.fileExists(atPath: Kit.setupLog) {
             NSWorkspace.shared.open(URL(fileURLWithPath: Kit.setupLog))
@@ -819,8 +912,9 @@ struct UpdateBanner: View {
                         Text(n).font(.callout).foregroundStyle(.secondary).lineLimit(3)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(Kit.isBuilt ? "Your game folder and saves are kept. The game is rebuilt afterwards (usually about a minute)."
-                                     : "Your game folder and saves are kept.")
+                    Text(!Kit.isBuilt ? "Your game folder and saves are kept."
+                         : u.appOnly ? "App update only: no rebuild needed. Your game folder and saves are kept."
+                         : "Includes engine/graphics changes: the game is rebuilt afterwards (usually about a minute). Your game folder and saves are kept.")
                         .font(.caption).foregroundStyle(.tertiary)
                 }
                 Spacer()
@@ -1027,6 +1121,14 @@ struct ReadyView: View {
                 .disabled(m.gameRunning)
                 Spacer()
             }
+            if let g = m.gameFolder ?? Kit.savedGameFolder {
+                Text("Game: " + (g as NSString).abbreviatingWithTildeInPath)
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity)
+                    .help(g)
+            }
             if !m.note.isEmpty {
                 Text(m.note).foregroundStyle(.secondary).frame(maxWidth: .infinity).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1035,10 +1137,27 @@ struct ReadyView: View {
                         "Controllers work over Bluetooth or USB. Quit the game with ⌘Q.")
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity).multilineTextAlignment(.center)
             }
+            if Updates.enabled && m.update == nil {
+                HStack {
+                    Spacer()
+                    Button {
+                        m.checkForUpdates(manual: true)
+                    } label: {
+                        Label("Check for Updates", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .controlSize(.regular)
+                    .disabled(m.gameRunning)
+                    Spacer()
+                }
+            }
             Spacer()
             Divider()
             HStack {
                 Button("Open Logs Folder") { m.openLogs() }
+                if Updates.source != nil {
+                    Button("Report a Problem…") { m.reportProblem() }
+                        .help("Opens a bug report on the 24mac GitHub page and shows your newest log to attach")
+                }
                 Spacer()
                 Button("Set Up Again…") { m.goToSetup() }.disabled(m.gameRunning)
             }

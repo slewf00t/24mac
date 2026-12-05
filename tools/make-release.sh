@@ -7,7 +7,7 @@
 #   RELEASE_BASE=http://127.0.0.1:8765/ ./make-release.sh ...  makes a release for a local test server.
 # Output: kit/releases/v<VERSION>/24mac-v<VERSION>.zip and latest.json
 set -euo pipefail
-KIT="${KIT_DIR:-/Volumes/SOL/24mac-v0.1}"   # KIT_DIR=<copy> for test releases
+KIT="${KIT_DIR:-/Volumes/DOCK_NVME/24mac-v0.1}"   # KIT_DIR=<copy> for test releases
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VER="${1:?usage: make-release.sh VERSION \"notes\" [owner/repo]}"
 NOTES="${2:?usage: make-release.sh VERSION \"notes\" [owner/repo]}"
@@ -34,7 +34,7 @@ cp "$HERE/app-src/main.swift" "$HERE/app-src/build-app.sh" "$KIT/source/app/"
 rm -rf "${OUT:?}"; mkdir -p "$OUT/stage"
 # a clean copy: never anything made by setup or play (game build, logs, paths)
 rsync -a --exclude '.DS_Store' --exclude 'eboot.app' --exclude 'build' --exclude 'logs' --exclude 'setup.log' \
-  --exclude '.game-folder' --exclude '.engine-mode' --exclude '.update' --exclude '.update-rebuild' \
+  --exclude '.game-folder' --exclude '.engine-mode' --exclude '.engine-built' --exclude '.update' --exclude '.update-rebuild' \
   --exclude 'PS4Recomp-src' "$KIT/" "$OUT/stage/24mac/"
 (cd "$OUT/stage" && zip -q -r -X -y "../$ZIP" 24mac)
 rm -rf "${OUT:?}/stage"
@@ -42,16 +42,21 @@ if unzip -l "$OUT/$ZIP" | grep -qiE 'eboot\.app/|CUSA37933|\.game-folder|setup\.
   echo "STOP: the zip contains game or personal files"; exit 1
 fi
 SHA=$(shasum -a 256 "$OUT/$ZIP" | cut -d' ' -f1)
+# the engine fingerprint: 24mac.app skips the rebuild when it matches the engine that built the game
+ENGINE=$(/usr/bin/python3 -I "$HERE/engine-id.py" "$KIT")
+[[ "$ENGINE" =~ ^[0-9a-f]{64}$ ]] || { echo "STOP: engine fingerprint failed"; exit 1; }
 SIZE=$(stat -f%z "$OUT/$ZIP")
 # signed with the key that only lives on this Mac (signing/): 24mac.app refuses updates without it
 SIG=$("$SIGN" sign "$KEY" "$VER" "$SHA")
 "$SIGN" verify "$(cat "$HERE/signing/update-signing-key.public")" "$VER" "$SHA" "$SIG" >/dev/null || { echo "STOP: signature check failed"; exit 1; }
-/usr/bin/python3 -I - "$OUT/latest.json" "$VER" "$NOTES" "$URL" "$SHA" "$SIZE" "$SIG" <<'PY'
+/usr/bin/python3 -I - "$OUT/latest.json" "$VER" "$NOTES" "$URL" "$SHA" "$SIZE" "$SIG" "$ENGINE" <<'PY'
 import json, sys
-out, ver, notes, url, sha, size, sig = sys.argv[1:]
-json.dump({"version": ver, "notes": notes, "url": url, "sha256": sha, "size": int(size), "signature": sig},
+out, ver, notes, url, sha, size, sig, engine = sys.argv[1:]
+json.dump({"version": ver, "notes": notes, "url": url, "sha256": sha, "size": int(size), "signature": sig,
+           "engine": engine},
           open(out, "w"), indent=2)
 PY
+echo "engine $ENGINE"
 echo "made $OUT/$ZIP ($((SIZE / 1048576)) MB) and $OUT/latest.json"
 echo "download URL inside latest.json: $URL"
 [ -n "${RELEASE_BASE:-}" ] || echo "Upload both files to a new GitHub release with the tag v$VER on $REPO (see GITHUB-RELEASE-STEPS.txt)."

@@ -106,7 +106,7 @@ if [ -z "$GAME" ]; then
   done
 fi
 [ -n "$GAME" ] || fail "no CUSA37933 folder of version $EXPECT_VER found. Put your game folder (the one with eboot.bin and sce_sys inside) into the 24mac folder, or run:  ./setup.sh /path/to/your/game/folder"
-GAME="$(cd "$GAME" && pwd)"
+GAME="$(cd "$GAME" && pwd -P)"   # the real path: through a symlink the build would skip the game modules
 [ -f "$GAME/eboot.bin" ] || fail "$GAME has no eboot.bin: use your extracted/decrypted game folder."
 V=$(app_ver "$GAME")
 [ "$V" = "$EXPECT_VER" ] || fail "$GAME is version ${V:-unknown}; this needs $EXPECT_VER (base game + 1.60 update merged)."

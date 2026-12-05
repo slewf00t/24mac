@@ -28,10 +28,11 @@ install them), and about 10 GB of free space next to 24mac.
 
 ## Updates
 
-24mac checks this page's latest release when it starts (or 24mac > Check for Updates…). Updates are downloaded only
+24mac checks this page's latest release when it starts (or click **Check for Updates** under Play). Updates are downloaded only
 from this project's releases, checked against a SHA-256 checksum **and** an Ed25519 signature made with a key that
-never leaves the maintainer's Mac; anything else is refused. Your game folder and saves are never touched. After an
-update, the game is rebuilt automatically (usually about a minute).
+never leaves the maintainer's Mac; anything else is refused. Your game folder and saves are never touched. The banner
+says whether an update is app-only (nothing is rebuilt) or changes the engine (the game is rebuilt automatically,
+usually about a minute).
 
 ## Known problems (help wanted)
 
@@ -40,8 +41,9 @@ update, the game is rebuilt automatically (usually about a minute).
 - Direct memory can fragment after long sessions.
 - Rare crash while loading.
 
-If you know Metal/MSL or the PS4 GPU (GCN), help with the shaders is very welcome. Please open an issue with your
-Mac model, macOS version and the log from the logs folder (24mac > Open Logs Folder).
+If you know Metal/MSL or the PS4 GPU (GCN), help with the shaders is very welcome. To report a bug, click
+**Report a Problem…** in 24mac: it opens an issue form with your Mac model and versions filled in and shows the newest
+log in Finder to attach.
 
 ## What's in this repository
 

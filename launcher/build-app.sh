@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds 24mac.app from main.swift (+ AppIcon.icns) into the kit folder given as $1.
-# Needs only Apple's Command Line Tools (swiftc). Usage: ./build-app.sh /Volumes/SOL/24mac-v0.1
+# Needs only Apple's Command Line Tools (swiftc). Usage: ./build-app.sh <24mac kit folder>
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KIT="${1:?usage: build-app.sh <kit folder>}"

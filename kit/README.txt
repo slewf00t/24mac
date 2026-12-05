@@ -56,17 +56,22 @@ Open 24mac.app and click "Play".
 - The first games stutter a little while shaders are prepared; it gets smoother as you play.
 - Saves are in ~/Library/Application Support/PS4Recomp/saves/
 - If the picture freezes for more than 10 seconds, 24mac closes the game automatically so the
-  Mac doesn't lock up. Every session is logged: click "Open Logs Folder" in 24mac and send the
-  newest file if you report a problem.
+  Mac doesn't lock up. Every session is logged (click "Open Logs Folder" in 24mac).
+- Found a bug? Click "Report a Problem..." in 24mac: it opens a bug report on the 24mac GitHub page
+  with your Mac model and versions filled in, and shows the newest log in Finder so you can drag it
+  into the report (needs a free GitHub account). 24mac itself never sends anything.
 
 
 UPDATING
 --------
-24mac updates itself: when a new version is out, a blue banner appears in the app (or use
-24mac > Check for Updates...). Click Update Now: it downloads the update from the 24mac GitHub page,
-checks that it is genuine (checksum and signature), installs it, restarts and rebuilds the game
-(usually about a minute, because setup keeps its build files: about 8 GB in the build folder).
-Your game folder and saves are never touched.
+24mac updates itself: when a new version is out, a blue banner appears in the app (or click
+Check for Updates under Play). Click Update Now: it downloads the update from the 24mac GitHub page,
+checks that it is genuine (checksum and signature), installs it and restarts. The banner says which
+kind of update it is:
+- App update only: just the 24mac app changed. Nothing is rebuilt.
+- Engine/graphics changes: 24mac rebuilds the game afterwards (usually about a minute, because setup
+  keeps its build files: about 8 GB in the build folder).
+Your game folder and saves are never touched. The game folder 24mac uses is shown under Play.
 Coming from 0.1 (no updater yet): unzip the new version, open its 24mac.app, choose your game folder
 and run setup once (about 10 minutes). Your saves are kept (they're stored outside the folder).
 
