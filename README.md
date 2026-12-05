@@ -36,8 +36,8 @@ usually about a minute).
 
 ## Known problems (help wanted)
 
-- Some shaders are wrong: black skates, faces and crowd shirts, dark ice at stoppages, a glitchy score graphic,
-  some replay close-ups.
+- Some shaders are wrong: some dark faces and crowd shirts, dark ice at stoppages, a glitchy score graphic,
+  some replay close-ups. (Black helmets, gloves and skates are fixed in 0.2.2.)
 - Direct memory can fragment after long sessions.
 - Rare crash while loading.
 

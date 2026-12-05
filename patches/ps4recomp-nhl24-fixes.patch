@@ -1904,6 +1904,20 @@ index 1b64193..0ae369e 100644
  }
  
  void shim_pthread_create(GuestContext *ctx) { RET_POSIX(create_from_guest(ctx, 0)); }
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h
+index 26a6876..51a325a 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h
+@@ -341,7 +341,8 @@ public:
+     // One RGBA32Uint texel holds one 16-byte BC block; Metal cannot blit between their formats.
+     void CopyPackedMipLevel(id<MTLTexture> blocks, id<MTLBuffer> staging, id<MTLTexture> dst,
+                             uint32_t level, MTLSize size) {
+-        const uint64_t row = blocks.width * 16;
++        const uint64_t row = blocks.width * ((blocks.pixelFormat == MTLPixelFormatRG32Uint ||
++                                                  blocks.pixelFormat == MTLPixelFormatRGBA16Uint) ? 8 : 16);
+         CopyTextureToBuffer(blocks, MTLSizeMake(blocks.width, blocks.height, 1), staging, row);
+         CopyBufferToTexture(staging, 0, row, 0, size, dst, 0, level, MTLOriginMake(0, 0, 0));
+     }
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
 index 74ef47d..3a1cba2 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
@@ -2045,7 +2059,7 @@ index 74ef47d..3a1cba2 100644
  }
  
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
-index a106d79..413bda3 100644
+index a106d79..d39f705 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
 @@ -651,14 +651,18 @@ void ArmMetaClear(MetaState& m, uint64_t bytes, uint64_t seq) {
@@ -2307,7 +2321,22 @@ index a106d79..413bda3 100644
              if (ShouldTrace()) {
                  fprintf(stderr, "[gnm-trace]    buf[%u] 0x%llx size %u stride %u%s\n", i, (unsigned long long)base,
                          bd.size_bytes, bd.stride, bb.is_written ? " written" : "");
-@@ -6703,7 +6894,7 @@ bool FloatCopyExact(MTLPixelFormat f) {
+@@ -6669,8 +6860,12 @@ bool FloatCopyExact(MTLPixelFormat f) {
+     const bool volume = img.mtl_texture_type == MTLTextureType3D;
+     if ((!volume && !IsMipChainType(img.mtl_texture_type)) || (!packed && img.num_levels < 2 && img.mtl_texture_type != MTLTextureType2DArray))
+         return nil;
+-    if (packed && (img.mtl_texture_type != MTLTextureType2D || img.pixel.bytes_per_block != 16 ||
+-                   img.tile_mode != TileMode::Thin1DThin))
++    // PS4Recomp/NHL 24: BC1/BC4 (8-byte blocks) and tiled layouts too (FindPackedMipTargets):
++    // the gear textures are BC-compressed by compute shaders at load. PS4_GNM_NO_PACKED_EXT=1: old rule.
++    static const bool packed_ext = !getenv("PS4_GNM_NO_PACKED_EXT");
++    if (packed && (img.mtl_texture_type != MTLTextureType2D ||
++                   (img.pixel.bytes_per_block != 16 && !(packed_ext && img.pixel.bytes_per_block == 8)) ||
++                   (!packed_ext && img.tile_mode != TileMode::Thin1DThin)))
+         return nil;
+     const uint32_t total_slices =
+         volume || img.mtl_texture_type == MTLTextureType2D ? 1u : std::max(1u, img.num_layers);
+@@ -6703,7 +6898,7 @@ bool FloatCopyExact(MTLPixelFormat f) {
          }
          State::MipChain& mc = it->second;
          if (!mc.sample_view || !(mc.sample_swizzle == img.view_swizzle)) {
@@ -2316,7 +2345,7 @@ index a106d79..413bda3 100644
                                                         textureType:mc.tex.textureType
                                                              levels:NSMakeRange(0, mc.tex.mipmapLevelCount)
                                                              slices:NSMakeRange(0, TextureTotalSlices(mc.tex))
-@@ -7834,6 +8025,16 @@ uint64_t CmaskSliceBytesOf(const ColorTarget& c) {
+@@ -7834,6 +8029,16 @@ uint64_t CmaskSliceBytesOf(const ColorTarget& c) {
      return tile_max ? (uint64_t)(tile_max + 1u) * 128ull : 0;
  }
  
@@ -2333,7 +2362,7 @@ index a106d79..413bda3 100644
  // seq (optional): the command buffer the clear belongs to. slice / slice_bytes: the draw's
  // slice of an array whose metadata holds slice_bytes per slice (0: not known, one slice).
  // The clear covers cleared_bytes / slice_bytes slices from the base. That count does not depend on
-@@ -8014,8 +8215,9 @@ void RememberPipeline(uint64_t stable) {
+@@ -8014,8 +8219,9 @@ void RememberPipeline(uint64_t stable) {
      d.vertexFunction = PipelineFn(vs);
      d.fragmentFunction = ps ? PipelineFn(ps) : nil;
      // the shaders' MSL hashes, for profilers and GPU captures (as the compute pipelines' label)
@@ -2345,7 +2374,7 @@ index a106d79..413bda3 100644
      for (int i = 0; i < 8; ++i) {
          if (!color_fmt[i]) continue;
          MTLRenderPipelineColorAttachmentDescriptor* ca = d.colorAttachments[i];
-@@ -9038,6 +9240,112 @@ bool ArgsPatchAvailable() {
+@@ -9038,6 +9244,112 @@ bool ArgsPatchAvailable() {
  // Without the kernel the copy is made on the CPU from the final record (counted as on the CPU). A
  // record that pending GPU work writes, or one that cannot be copied (no arena memory), is used as
  // it is and counted ("record offsets unchecked"): such a draw is never skipped for this.
@@ -2458,7 +2487,7 @@ index a106d79..413bda3 100644
  void IndirectRecordOffsets(const DrawArgs& a, uint32_t vertex_offset, uint32_t instance_offset, __strong id<MTLBuffer>* buf,
                             uint64_t* off) {
      const uint32_t n = a.indexed ? 5 : 4;
-@@ -9841,6 +10149,51 @@ void DumpAfterWork(id<MTLTexture> rt, const char* what) {
+@@ -9841,6 +10153,51 @@ void DumpAfterWork(id<MTLTexture> rt, const char* what) {
      if (!WriteTexturePng(rt, path)) fprintf(stderr, "[gnm-draw] dump draw: cannot write %s\n", path);
  }
  
@@ -2510,7 +2539,7 @@ index a106d79..413bda3 100644
  // PS4_GNM_DUMP_RT=<present index>: write every GPU color target as PNG (debugging)
  // traced indirect draws: argument address and a label, printed with their final arguments
  // when the targets are dumped (after the GPU finished the frame)
-@@ -12319,6 +12672,7 @@ void EncodeTessDraw(DrawRec& r) {
+@@ -12319,6 +12676,7 @@ void EncodeTessDraw(DrawRec& r) {
          if (!c.enabled || !(mrt_mask & (1u << i))) continue;
          if (!c.mtl_format) continue;
          if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
@@ -2518,7 +2547,7 @@ index a106d79..413bda3 100644
          RegisterDcc(c);
          const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                     BackendHas(kGnmCapCompute | kGnmCapCopies) &&
-@@ -12785,6 +13139,7 @@ void EncodeGsDraw(DrawRec& r) {
+@@ -12785,6 +13143,7 @@ void EncodeGsDraw(DrawRec& r) {
          if (!c.enabled || !(mrt_mask & (1u << i))) continue;
          if (!c.mtl_format) continue;
          if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
@@ -2526,7 +2555,7 @@ index a106d79..413bda3 100644
          RegisterDcc(c);
          const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                     BackendHas(kGnmCapCompute | kGnmCapCopies) &&
-@@ -13717,6 +14072,7 @@ void DrawEncode(DrawRec& r) {
+@@ -13717,6 +14076,7 @@ void DrawEncode(DrawRec& r) {
                  continue;
              }
              if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
@@ -2534,7 +2563,7 @@ index a106d79..413bda3 100644
              RegisterDcc(c);
              const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                         BackendHas(kGnmCapCompute | kGnmCapCopies) &&
-@@ -14271,6 +14627,8 @@ void DrawEncode(DrawRec& r) {
+@@ -14271,6 +14631,8 @@ void DrawEncode(DrawRec& r) {
          if (S.be->OpenEncoder() == GnmEncoder::Render) {
              key.has_hazard = HasPassAttachmentHazard(S.pass, vs, vs_flat, ps, ps_flat);
          }
@@ -2543,7 +2572,7 @@ index a106d79..413bda3 100644
          if (!BeginPass(key, clr, hold, true, allow_depth_omit)) {
              NoteSkip(SkipReason::PassBegin);
              return;
-@@ -14473,6 +14831,10 @@ void DrawEncode(DrawRec& r) {
+@@ -14473,6 +14835,10 @@ void DrawEncode(DrawRec& r) {
              wr.b = ps_addr;
              wr.n = args.count;
              wr.inst = inst;
@@ -2554,7 +2583,7 @@ index a106d79..413bda3 100644
              LogWork(wr);
          }
          if (trace)
-@@ -14491,6 +14853,15 @@ void DrawEncode(DrawRec& r) {
+@@ -14491,6 +14857,15 @@ void DrawEncode(DrawRec& r) {
              snprintf(what, sizeof(what), "ps%llx_rt%llx", (unsigned long long)ps_addr, (unsigned long long)rs.color[0].address);
              DumpAfterWork(key.color[0], what);
          }
@@ -2570,7 +2599,7 @@ index a106d79..413bda3 100644
          if (trace) {
              fprintf(stderr, "[gnm-trace] %s\n", desc);
              if (indirect) {
-@@ -14631,6 +15002,115 @@ void GmCommandBufferFailed(const std::vector<std::shared_ptr<GmTicket>>& tickets
+@@ -14631,6 +15006,115 @@ void GmCommandBufferFailed(const std::vector<std::shared_ptr<GmTicket>>& tickets
      GmNotify();
  }
  
@@ -2686,7 +2715,7 @@ index a106d79..413bda3 100644
  // Binds and encodes one dispatch of r's shader: on `forced` (a re-run on the second queue) or on
  // the open compute encoder (nil). args: indirect arguments to dispatch with instead of r's size
  // (a guest memory pass: the gate's). tex_out: records the textures bound; tex_in: binds these
-@@ -14644,7 +15124,21 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+@@ -14644,7 +15128,21 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
      if (!forced && labels && S.be->OpenEncoder() == GnmEncoder::Compute) S.be->EndEncoder();
      if (!forced) ComputeEncoder();
      const GnmComputeSink enc{S.be.get(), forced}; // forced: a queue2 encoder; nil: the backend's
@@ -2708,7 +2737,7 @@ index a106d79..413bda3 100644
      if (!forced && labels)
          S.be->SetEncoderLabel([NSString stringWithFormat:@"CS 0x%llx %ux%ux%u x %lux%lux%lu%s", (unsigned long long)r.addr, r.dim_x,
                                                 r.dim_y, r.dim_z, (unsigned long)tg.width, (unsigned long)tg.height,
-@@ -14682,6 +15176,9 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+@@ -14682,6 +15180,9 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
      }
      if (args) {
          enc.DispatchIndirect(args, args_off, tg);
@@ -2718,7 +2747,7 @@ index a106d79..413bda3 100644
      } else if (r.indirect_addr) {
          id<MTLBuffer> ab;
          uint64_t off;
-@@ -14696,6 +15193,15 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+@@ -14696,6 +15197,15 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
          enc.Dispatch(MTLSizeMake(r.dim_x, r.dim_y, r.dim_z), tg);
      }
      if (!forced) S.pending = true;
@@ -2734,7 +2763,7 @@ index a106d79..413bda3 100644
      // the dispatch is encoded: its buffer stores happen. A guest memory dispatch's stores happen
      // only if its pass ran (the gate's verdict): GmRunSync and GmDispatchFast hand them on then.
      if (!r.cs->info.uses_guest_memory) FlushBufferStores();
-@@ -15332,7 +15838,7 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
+@@ -15332,7 +15842,7 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
      if (cs->bg_pso_started) return;
      cs->bg_pso_started = true;
      const std::shared_ptr<ps4gnm_kernels::Job> kjob = cs->kjob;
@@ -2743,7 +2772,7 @@ index a106d79..413bda3 100644
      const bool store = cs->lib_stage == ps4gnm_lib_store::kKernel;
      const ps4gnm_lib_store::Key lib_key = cs->lib_key;
      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-@@ -15344,7 +15850,8 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
+@@ -15344,7 +15854,8 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
          MTLComputePipelineDescriptor* cpd = [MTLComputePipelineDescriptor new];
          cpd.computeFunction = fn;
          if (wg > 0 && wg <= 1024) cpd.maxTotalThreadsPerThreadgroup = (NSUInteger)wg;
@@ -2753,7 +2782,7 @@ index a106d79..413bda3 100644
          const uint64_t ck[2] = {msl_hash, wg};
          const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
          ps4gnm_pso_archive::Attach(cpd);
-@@ -15503,6 +16010,54 @@ static MainMark Now() {
+@@ -15503,6 +16014,54 @@ static MainMark Now() {
      bool operator!=(const MainMark& o) const { return memcmp(v, o.v, sizeof(v)) != 0; }
  };
  
@@ -2808,7 +2837,7 @@ index a106d79..413bda3 100644
  void DispatchEncode(DispatchRec*& rp) {
      const AliasJob alias_job;
      DispatchRec& r = *rp;
-@@ -15576,7 +16131,7 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -15576,7 +16135,7 @@ void DispatchEncode(DispatchRec*& rp) {
              // Names the kernel by its MSL hash (<hash>.metal in the MSL cache) in Instruments' Shader
              // Timeline and GPU captures, which otherwise show every guest shader as "main0".
              // Binary archive lookups ignore pipeline labels.
@@ -2817,7 +2846,7 @@ index a106d79..413bda3 100644
              const uint64_t ck[2] = {cs->msl_hash, wg};
              const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
              ps4gnm_pso_archive::Attach(cpd);
-@@ -15621,6 +16176,7 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -15621,6 +16180,7 @@ void DispatchEncode(DispatchRec*& rp) {
          // Metadata clears (CMASK/HTILE written by a compute shader): track instead of running
          // (shadPS4 Rasterizer::IsComputeMetaClear)
          std::vector<uint32_t>& flat = r.flat;
@@ -2825,7 +2854,7 @@ index a106d79..413bda3 100644
          // HLE buffer copy compute shader (shadPS4 ExecuteCopyShaderHLE, pgm_hash 0xfefebf9f /
          // msl_hash 0xbbefe89a74224c0c): copies slices of a source buffer into a destination buffer
          // via a 12-byte-stride control buffer ({dst_idx, src_idx, end}). Running it as a translated
-@@ -15928,6 +16484,8 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -15928,6 +16488,8 @@ void DispatchEncode(DispatchRec*& rp) {
          wr.inst = dim_y;
          wr.extra = dim_z;
          wr.dispatch = true;
@@ -2834,7 +2863,7 @@ index a106d79..413bda3 100644
          wr.pgm = cs->info.pgm_hash;
          wr.gm = cs->info.uses_guest_memory ? (ticket ? 2 : 1) : 0;
          wr.ticket = ticket;
-@@ -16362,7 +16920,31 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
+@@ -16362,7 +16924,31 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
          static const bool async_no_fence = getenv("PS4_GNM_ASYNC_NO_FENCE") != nullptr;
          static const bool writeback_all = getenv("PS4_GNM_WRITEBACK_ALL") != nullptr;
          const bool no_fence_wait = !async_no_fence && !g_gpu_fence_state.CanSkipPresentDrain();
@@ -3086,10 +3115,18 @@ index 3a41ebd..e2cac13 100644
                  g_flip_wait_suspended.store(g_gfx.flip_wait, std::memory_order_release);
                  if (g_gfx.flip_wait)
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
-index 6520b00..1adce73 100644
+index 6520b00..2c80314 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
-@@ -1193,6 +1193,11 @@ private:
+@@ -939,6 +939,7 @@ public:
+     // Find a BC mip chain produced as one RGBA32Uint target per level (one texel per block).
+     uint32_t FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
+                                   uint64_t* addrs = nullptr) const;
++    mutable std::unordered_set<uint64_t> logged_packed_; // PS4_GNM_LOG_PACKED, once per address
+     // Version of a GPU-owned color surface for derived copies; zero means it cannot be reused.
+     std::pair<uint64_t, uint64_t> ColorTargetVersion(uint64_t address, id<MTLTexture> tex) const;
+     id<MTLTexture> FindDepthTarget(uint64_t address) const;
+@@ -1193,6 +1194,11 @@ private:
  };
  #endif
  
@@ -3102,7 +3139,7 @@ index 6520b00..1adce73 100644
  
  #endif // PS4_GNM_RESOURCES_H
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
-index fcc3869..3d68d2f 100644
+index fcc3869..bb3bee3 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
 @@ -28,6 +28,7 @@
@@ -3289,7 +3326,78 @@ index fcc3869..3d68d2f 100644
                  if (!e->color_twin) return nil;
                  attachment = e->color_twin;
              }
-@@ -5135,7 +5181,7 @@ bool RawBlit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> tex, id<MT
+@@ -4768,15 +4814,44 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+ 
+ uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
+                                             uint64_t* addrs) const {
+-    if (!img.pixel.compressed || img.pixel.bytes_per_block != 16 || img.mtl_texture_type != MTLTextureType2D ||
+-        img.num_samples != 1 || img.tile_mode != TileMode::Thin1DThin || !HintNear(img.address, 1))
++    // PS4Recomp/NHL 24: 8-byte blocks (BC1/BC4 written as RG32Uint) and tiled layouts too: the gear
++    // and crowd textures are compressed on the GPU at load (2D-thin BC1). PS4_GNM_NO_PACKED_EXT=1: the
++    // original RGBA32Uint/Thin1DThin-only rule.
++    static const bool ext = !getenv("PS4_GNM_NO_PACKED_EXT");
++    static const bool log_packed = getenv("PS4_GNM_LOG_PACKED") != nullptr;
++    const uint32_t bpb = img.pixel.bytes_per_block;
++    const MTLPixelFormat block_fmt = bpb == 8 ? MTLPixelFormatRG32Uint : MTLPixelFormatRGBA32Uint;
++    // NHL 24 writes BC1 blocks as 16_16_16_16 Uint (RGBA16Uint): any 8-byte uint texel holds a block
++    const auto is_block_fmt = [&](uint32_t f) {
++        return f == (uint32_t)block_fmt || (ext && bpb == 8 && f == (uint32_t)MTLPixelFormatRGBA16Uint);
++    };
++    if (!img.pixel.compressed || (bpb != 16 && !(ext && bpb == 8)) || img.mtl_texture_type != MTLTextureType2D ||
++        img.num_samples != 1 || (!ext && img.tile_mode != TileMode::Thin1DThin))
++        return 0;
++    if (!HintNear(img.address, 1)) {
++        if (log_packed) {
++            TimedLock lk(mutex_);
++            if (logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
++                fprintf(stderr, "[gnm-packed] 0x%llx %ux%u bc%u tile %u: no GPU surface near\n",
++                        (unsigned long long)img.address, img.width, img.height, bpb, (uint32_t)img.tile_mode);
++        }
+         return 0;
++    }
+     TimedLock lk(mutex_);
+     const auto latest = [&](uint64_t address) {
+         return LastWrittenLocked(address, Entry::Color, [](const Entry*) { return true; });
+     };
+     const Entry* base = latest(img.address);
+-    if (!base || base->mtl_format != MTLPixelFormatRGBA32Uint || !base->write_order) return 0;
++    if (!base || !is_block_fmt(base->mtl_format) || !base->write_order) {
++        if (log_packed && (!base || !base->write_order) && logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
++            fprintf(stderr, "[gnm-packed] 0x%llx %ux%u bc%u tile %u: no GPU-written surface\n",
++                    (unsigned long long)img.address, img.width, img.height, bpb, (uint32_t)img.tile_mode);
++        else if (log_packed && base && base->write_order && logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
++            fprintf(stderr, "[gnm-packed] 0x%llx %ux%u bc%u: GPU surface there is fmt %lu %ux%u, not packed blocks\n",
++                    (unsigned long long)img.address, img.width, img.height, bpb, (unsigned long)base->mtl_format,
++                    base->width, base->height);
++        return 0;
++    }
+     // The Neo alternate layout and bank swizzle affect macro tiles, not Thin1DThin.
+     const SurfaceDesc sd = img.ToSurfaceDesc();
+     SurfaceLayout layout{};
+@@ -4788,14 +4863,19 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+         const uint64_t addr = img.address + layout.mips[m].offset;
+         const Entry* e = m == 0 ? base : latest(addr);
+         const MipLayout& level = layout.mips[m];
+-        if (!e || !e->write_order || e->mtl_format != MTLPixelFormatRGBA32Uint ||
++        if (!e || !e->write_order || !is_block_fmt(e->mtl_format) ||
+             e->tex_type != MTLTextureType2D || e->samples != 1 || e->levels != 1 ||
+             e->width != (std::max(1u, img.width >> m) + 3) / 4 ||
+             e->height != (std::max(1u, img.height >> m) + 3) / 4 ||
+-            e->surf.tile_mode != sd.tile_mode || !(e->cb_swizzle == CompMapping{}) ||
++            e->surf.tile_mode != sd.tile_mode || e->surf.alt_tile != sd.alt_tile || !(e->cb_swizzle == CompMapping{}) ||
+             e->layout.mips[0].pitch != level.pitch ||
+-            e->layout.mips[0].height != level.height || e->size != level.size)
++            e->layout.mips[0].height != level.height || e->size != level.size) {
++            if (log_packed && logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
++                fprintf(stderr, "[gnm-packed] 0x%llx %ux%u bc%u tile %u: chain breaks at mip %u/%u (%s)\n",
++                        (unsigned long long)img.address, img.width, img.height, bpb, (uint32_t)sd.tile_mode, m,
++                        layout.num_mips, !e ? "no GPU surface" : !is_block_fmt(e->mtl_format) ? "format" : "layout");
+             return 0;
++        }
+         TouchLocked(e);
+         srcs[m] = e->tex;
+         if (addrs) addrs[m] = addr;
+@@ -5135,7 +5215,7 @@ bool RawBlit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> tex, id<MT
      const bool cube = tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray;
      const bool is3d = tex.textureType == MTLTextureType3D;
      const NSUInteger slices = tex.arrayLength * (cube ? 6 : 1);
@@ -3298,7 +3406,7 @@ index fcc3869..3d68d2f 100644
      id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
      NSUInteger off = 0;
      const bool ds = fmt == kDepth32Float_Stencil8;
-@@ -5429,7 +5475,7 @@ bool SmallTargetTexelsAt(const ColorTarget& c, uint32_t width, uint32_t height,
+@@ -5429,7 +5509,7 @@ bool SmallTargetTexelsAt(const ColorTarget& c, uint32_t width, uint32_t height,
          const uint32_t storage_key = img.pixel.mtl_format ^ (0x80000000u) ^ ((uint32_t)e->tex.textureType << 12) ^
                                       (uint32_t)e->tex.arrayLength;
          if (!e->alias || e->alias_key != storage_key) {
@@ -3307,7 +3415,7 @@ index fcc3869..3d68d2f 100644
              if (v) {
                  ReleaseTextureLocked(AliasCopy(e));
                  e->alias = v;
-@@ -5515,7 +5561,7 @@ static bool ReadTextureBytes(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTex
+@@ -5515,7 +5595,7 @@ static bool ReadTextureBytes(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTex
          return true;
      }
      id<MTLBuffer> buf = [dev newBufferWithLength:out->size() options:MTLResourceStorageModeShared];

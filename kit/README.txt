@@ -6,7 +6,8 @@ recompiler (PS4Recomp, https://github.com/wie-project/PS4Recomp, with NHL 24 fix
 No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
-Known issues: black skates and some black faces/crowd shirts, a small glitch on the score graphic
+Fixed in 0.2.2: team colours on helmets, gloves and skates (they were black).
+Known issues: some faces and crowd shirts can still look dark, a small glitch on the score graphic
 after a goal, replay close-ups look a bit off, the ice is slightly flat (its reflections are turned
 off because they made the ice glow white). Rare crashes or freezes can still happen.
 
