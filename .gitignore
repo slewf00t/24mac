@@ -1,0 +1,8 @@
+.DS_Store
+*.private
+signing/
+releases/
+build/
+eboot.app/
+logs/
+CUSA*/

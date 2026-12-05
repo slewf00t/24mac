@@ -1,0 +1,1114 @@
+// 24mac.app: a front end for the 24mac kit (setup.sh / play.sh), for people who don't use Terminal.
+// It lives inside the kit folder and finds setup.sh, play.sh and engine/ next to itself.
+// Build: see build-app.sh. Swift 6 toolchain, Swift 5 language mode, macOS 14+.
+import AppKit
+import CryptoKit
+import SwiftUI
+
+// MARK: - The kit folder
+
+enum Kit {
+    /// The folder 24mac.app is in.
+    /// The folder 24mac.app is in. If macOS runs the app from a hidden copy (App Translocation, for
+    /// downloaded files that are still quarantined), this is the real folder, not the hidden one.
+    static let dir: URL = (Translocation.originalURL(of: Bundle.main.bundleURL) ?? Bundle.main.bundleURL)
+        .deletingLastPathComponent()
+    static var isTranslocated: Bool { Bundle.main.bundleURL.path.contains("/AppTranslocation/") }
+    static func path(_ p: String) -> String { dir.appendingPathComponent(p).path }
+    static var setupScript: String { path("setup.sh") }
+    static var playScript: String { path("play.sh") }
+    static var eboot: String { path("eboot.app/Contents/MacOS/eboot") }
+    static var setupLog: String { path("setup.log") }
+    static var logsDir: String { path("logs") }
+    static var isComplete: Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: setupScript) && fm.fileExists(atPath: playScript)
+            && fm.fileExists(atPath: path("engine/bin/ps4-recomp"))
+    }
+    static var version: String {
+        ((try? String(contentsOfFile: path("VERSION"), encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    /// The game folder setup.sh built from (.game-folder), if any.
+    static var savedGameFolder: String? {
+        guard let s = try? String(contentsOfFile: path(".game-folder"), encoding: .utf8) else { return nil }
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+    static var isBuilt: Bool { FileManager.default.isExecutableFile(atPath: eboot) }
+    static var hasHomebrew: Bool {
+        ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].contains { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+}
+
+// MARK: - App Translocation
+
+/// macOS runs a quarantined app (downloaded or copied from a download, not yet moved by Finder) from a
+/// hidden read-only copy under /private/var/folders/.../AppTranslocation/. 24mac then can't see the kit
+/// files next to it. Security.framework can tell us the real location (these functions are public C
+/// symbols without a header, so they are looked up at run time).
+enum Translocation {
+    private typealias IsFn = @convention(c) (CFURL, UnsafeMutablePointer<Bool>, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Bool
+    private typealias OrigFn = @convention(c) (CFURL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
+    private static let lib = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY)
+
+    static func originalURL(of url: URL) -> URL? {
+        guard let lib, let isSym = dlsym(lib, "SecTranslocateIsTranslocatedURL"),
+              let origSym = dlsym(lib, "SecTranslocateCreateOriginalPathForURL") else { return nil }
+        let isFn = unsafeBitCast(isSym, to: IsFn.self)
+        let origFn = unsafeBitCast(origSym, to: OrigFn.self)
+        var translocated = false
+        guard isFn(url as CFURL, &translocated, nil), translocated,
+              let orig = origFn(url as CFURL, nil)?.takeRetainedValue() else { return nil }
+        return orig as URL
+    }
+
+    /// If we run from a hidden copy: clear the quarantine mark on the real 24mac folder (setup.sh does
+    /// the same) and reopen the app from there. Returns true if a relaunch was started (then quit).
+    static func relaunchFromRealFolderIfNeeded() -> Bool {
+        guard Kit.isTranslocated, let real = originalURL(of: Bundle.main.bundleURL) else { return false }
+        let kit = real.deletingLastPathComponent().path
+        run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", kit])
+        // only relaunch when the mark is really gone, or macOS would translocate it again (a loop)
+        guard getxattr(real.path, "com.apple.quarantine", nil, 0, 0, 0) < 0 else { return false }
+        var args = ["-n", real.path]
+        let mine = Array(CommandLine.arguments.dropFirst())
+        if !mine.isEmpty { args += ["--args"] + mine }
+        run("/usr/bin/open", args)
+        return true
+    }
+
+    private static func run(_ exe: String, _ args: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run(); p.waitUntilExit() } catch {}
+    }
+}
+
+/// APP_VER from <folder>/sce_sys/param.sfo (same parser as setup.sh).
+func appVersion(of folder: String) -> String? {
+    guard let d = FileManager.default.contents(atPath: folder + "/sce_sys/param.sfo"), d.count >= 20 else { return nil }
+    let b = [UInt8](d)
+    func u16(_ o: Int) -> Int { o + 2 <= b.count ? Int(b[o]) | Int(b[o + 1]) << 8 : 0 }
+    func u32(_ o: Int) -> Int { o + 4 <= b.count ? Int(b[o]) | Int(b[o + 1]) << 8 | Int(b[o + 2]) << 16 | Int(b[o + 3]) << 24 : 0 }
+    let kt = u32(8), dt = u32(12), n = u32(16)
+    for i in 0..<min(n, 4096) {
+        let e = 20 + 16 * i
+        guard e + 16 <= b.count else { break }
+        let ko = u16(e), ln = u32(e + 4), dof = u32(e + 12)
+        var k = kt + ko, key = [UInt8]()
+        while k < b.count, b[k] != 0 { key.append(b[k]); k += 1 }
+        if String(decoding: key, as: UTF8.self) == "APP_VER" {
+            let s = dt + dof
+            guard s >= 0, s + ln <= b.count else { return nil }
+            return String(decoding: b[s..<s + ln].filter { $0 != 0 }, as: UTF8.self)
+        }
+    }
+    return nil
+}
+
+func gameIsRunning() -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+    p.arguments = ["-f", "MacOS/eboot$"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return false }
+    p.waitUntilExit()
+    return p.terminationStatus == 0
+}
+
+// MARK: - Updates
+
+/// latest.json, uploaded with every GitHub release next to the zip:
+/// {"version": "0.2", "notes": "...", "url": "https://github.com/OWNER/REPO/releases/download/v0.2/24mac-v0.2.zip",
+///  "sha256": "<64 hex>", "size": 51118777, "signature": "<base64 Ed25519>"}
+/// The signature is made on the maintainer's Mac (kit/signing, never shipped) over the version and the zip's
+/// SHA-256, so a changed latest.json or zip is refused even if the GitHub account is taken over.
+struct UpdateInfo: Decodable {
+    let version: String
+    let notes: String?
+    let url: String
+    let sha256: String
+    let size: Int64?
+    let signature: String?
+
+    static let publicKey = "K6TLy/CW5OhIHeXCpgIZokb5w6Ld2xsxeOWCoQJ3aRU="
+    var isSigned: Bool {
+        guard let sig = signature.flatMap({ Data(base64Encoded: $0) }),
+              let raw = Data(base64Encoded: UpdateInfo.publicKey),
+              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: raw),
+              sha256.range(of: "^[0-9a-fA-F]{64}$", options: .regularExpression) != nil else { return false }
+        let msg = Data("24mac update v1\n\(version)\n\(sha256.lowercased())\n".utf8)
+        return key.isValidSignature(sig, for: msg)
+    }
+}
+
+enum Updates {
+    /// "owner/repo" from the kit's UPDATE_SOURCE file; nil turns updates off.
+    static var source: String? {
+        let s = ((try? String(contentsOfFile: Kit.path("UPDATE_SOURCE"), encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.range(of: #"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil ? s : nil
+    }
+    /// Testing aid: 24mac.app --args --update-base http://127.0.0.1:8765/ (localhost only).
+    static var testBase: String? {
+        let a = CommandLine.arguments
+        guard let i = a.firstIndex(of: "--update-base"), i + 1 < a.count,
+              let u = URL(string: a[i + 1]), ["127.0.0.1", "localhost"].contains(u.host ?? "") else { return nil }
+        return a[i + 1].hasSuffix("/") ? a[i + 1] : a[i + 1] + "/"
+    }
+    static var enabled: Bool { testBase != nil || source != nil }
+    static var manifestURL: URL? {
+        if let b = testBase { return URL(string: b + "latest.json") }
+        guard let s = source else { return nil }
+        return URL(string: "https://github.com/\(s)/releases/latest/download/latest.json")
+    }
+    /// Downloads are only taken from this project's own releases.
+    static func allowed(_ url: URL) -> Bool {
+        if let b = testBase { return url.absoluteString.hasPrefix(b) }
+        guard let s = source else { return false }
+        return url.absoluteString.hasPrefix("https://github.com/\(s)/releases/download/")
+    }
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }, y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+            if p != q { return p > q }
+        }
+        return false
+    }
+    static var stagingDir: String { Kit.path(".update") }
+    static var rebuildMarker: String { Kit.path(".update-rebuild") }
+    /// What an update replaces. Everything else (eboot.app, build/, logs/, .game-folder, saves) stays.
+    static let kitItems = ["engine", "source", "setup.sh", "play.sh", "Play 24mac.command", "README.txt",
+                           "VERSION", "UPDATE_SOURCE", "24mac.app"]
+
+    static func sha256(of url: URL) -> String? {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        var hasher = SHA256()
+        while let d = try? h.read(upToCount: 1 << 20), !d.isEmpty { hasher.update(data: d) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func run(_ exe: String, _ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return -1 }
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+
+    struct InstallError: LocalizedError {
+        let errorDescription: String?
+        init(_ s: String) { errorDescription = s }
+    }
+
+    /// Unpacks the verified zip and swaps the kit's files for the new ones. On any error the old files
+    /// are put back. Then leaves a marker so the relaunched app rebuilds the game.
+    static func install(zip: URL, version: String) throws {
+        let fm = FileManager.default
+        try? fm.removeItem(atPath: stagingDir)
+        let newDir = stagingDir + "/new", oldDir = stagingDir + "/old"
+        try fm.createDirectory(atPath: newDir, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: oldDir, withIntermediateDirectories: true)
+        guard run("/usr/bin/ditto", ["-x", "-k", zip.path, newDir]) == 0 else { throw InstallError("Could not unpack the update.") }
+        // the zip holds one folder (24mac/); use the one that has setup.sh in it
+        var top = newDir
+        if !fm.fileExists(atPath: top + "/setup.sh"),
+           let sub = (try? fm.contentsOfDirectory(atPath: newDir))?.first(where: { fm.fileExists(atPath: newDir + "/" + $0 + "/setup.sh") }) {
+            top = newDir + "/" + sub
+        }
+        let ver = ((try? String(contentsOfFile: top + "/VERSION", encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard fm.isExecutableFile(atPath: top + "/24mac.app/Contents/MacOS/24mac"),
+              fm.isExecutableFile(atPath: top + "/engine/bin/ps4-recomp"),
+              fm.fileExists(atPath: top + "/setup.sh"), ver == version else {
+            throw InstallError("The update is incomplete (expected 24mac \(version), found \(ver.isEmpty ? "nothing" : ver)).")
+        }
+        _ = run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", top])
+        var moved: [String] = []
+        do {
+            for name in kitItems where fm.fileExists(atPath: top + "/" + name) {
+                let cur = Kit.path(name)
+                if fm.fileExists(atPath: cur) { try fm.moveItem(atPath: cur, toPath: oldDir + "/" + name) }
+                try fm.moveItem(atPath: top + "/" + name, toPath: cur)
+                moved.append(name)
+            }
+        } catch {
+            for name in moved.reversed() {
+                try? fm.removeItem(atPath: Kit.path(name))
+                try? fm.moveItem(atPath: oldDir + "/" + name, toPath: Kit.path(name))
+            }
+            if let name = kitItems.first(where: { !moved.contains($0) && fm.fileExists(atPath: oldDir + "/" + $0) }) {
+                try? fm.moveItem(atPath: oldDir + "/" + name, toPath: Kit.path(name))
+            }
+            throw InstallError("Could not install the update (\(error.localizedDescription)). Nothing was changed.")
+        }
+        // the launcher's old name (before 0.2)
+        if fm.fileExists(atPath: Kit.path("Play NHL 24.command")) {
+            try? fm.moveItem(atPath: Kit.path("Play NHL 24.command"), toPath: oldDir + "/Play NHL 24.command")
+        }
+        try? version.write(toFile: rebuildMarker, atomically: true, encoding: .utf8)
+    }
+}
+
+/// Downloads one file with progress, into `dest`.
+final class Downloader: NSObject, URLSessionDownloadDelegate {
+    private let dest: URL
+    private let onProgress: (Double) -> Void
+    private var cont: CheckedContinuation<URL, Error>?
+    private var result: Result<URL, Error>?
+
+    init(dest: URL, onProgress: @escaping (Double) -> Void) {
+        self.dest = dest
+        self.onProgress = onProgress
+    }
+
+    func download(_ url: URL) async throws -> URL {
+        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        return try await withCheckedThrowingContinuation { c in
+            cont = c
+            session.downloadTask(with: url).resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        if totalBytesExpectedToWrite > 0 { onProgress(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)) }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let code = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else { result = .failure(Updates.InstallError("The download failed (HTTP \(code)).")); return }
+        do {
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: location, to: dest)
+            result = .success(dest)
+        } catch { result = .failure(error) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error { cont?.resume(throwing: error) }
+        else { cont?.resume(with: result ?? .failure(Updates.InstallError("The download failed."))) }
+        cont = nil
+    }
+}
+
+// MARK: - Model
+
+enum Screen: Equatable {
+    case brokenKit
+    case welcome
+    case settingUp
+    case failed
+    case ready
+    case gameMissing(String)
+    case updating
+}
+
+struct FolderCheck {
+    var ok = false
+    var message = ""
+}
+
+@MainActor
+final class Model: ObservableObject {
+    static let shared = Model()
+
+    @Published var screen: Screen = .welcome
+    // welcome
+    @Published var gameFolder: String?
+    @Published var folderCheck = FolderCheck()
+    @Published var useHomebrew = Kit.hasHomebrew
+    // setup
+    @Published var phase = ""
+    @Published var detail = ""
+    @Published var progress: Double?
+    @Published var progressText = ""
+    @Published var elapsed: TimeInterval = 0
+    @Published var failure = ""
+    // play
+    @Published var gameRunning = false
+    @Published var note = ""
+    @Published var justFinished = false
+    // updates
+    @Published var update: UpdateInfo?
+    @Published var updateStatus = ""
+    @Published var updateProgress: Double?
+    @Published var failedUpdate = false
+    @Published var updatedTo: String?
+    private var updateRebuild = false
+    private var autoRebuildTried = false
+
+    private var setupProc: Process?
+    private var playProc: Process?
+    private var setupStart = Date()
+    private var outputBuffer = ""
+    private var outputLines: [String] = []
+    private var cancelled = false
+    private var timer: Timer?
+
+    var setupRunning: Bool { setupProc?.isRunning ?? false }
+
+    init() {
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            Task { @MainActor in Model.shared.tick() }
+        }
+        // leftovers of an installed update (the old files) are no longer needed
+        if !FileManager.default.fileExists(atPath: Updates.rebuildMarker) {
+            try? FileManager.default.removeItem(atPath: Updates.stagingDir)
+        }
+        refresh()
+        checkForUpdates(manual: false)
+    }
+
+    /// Decide which screen to show from the kit's state on disk.
+    func refresh() {
+        if !Kit.isComplete { screen = .brokenKit; return }
+        if setupRunning { screen = .settingUp; return }
+        if Kit.isBuilt, let g = Kit.savedGameFolder {
+            if FileManager.default.fileExists(atPath: g + "/sce_sys") {
+                screen = .ready
+                if FileManager.default.fileExists(atPath: Updates.rebuildMarker) && !autoRebuildTried && !gameIsRunning() {
+                    autoRebuildTried = true
+                    startUpdateRebuild(game: g)
+                }
+            } else {
+                screen = .gameMissing(g)
+            }
+            return
+        }
+        if gameFolder == nil, let g = Kit.savedGameFolder { setFolder(g) }
+        // testing aid: open 24mac.app --args --folder <path> pre-fills the folder (same checks as the picker)
+        let args = CommandLine.arguments
+        if gameFolder == nil, let i = args.firstIndex(of: "--folder"), i + 1 < args.count { setFolder(args[i + 1]) }
+        screen = .welcome
+    }
+
+    /// After an update was installed: rebuild the game with the new engine (usually about a minute).
+    func startUpdateRebuild(game: String) {
+        setFolder(game)
+        guard folderCheck.ok else { return }
+        let mode = ((try? String(contentsOfFile: Kit.path(".engine-mode"), encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        useHomebrew = mode == "homebrew" && Kit.hasHomebrew
+        updateRebuild = true
+        startSetup()
+    }
+
+    func goToSetup() {
+        if gameFolder == nil, let g = Kit.savedGameFolder { setFolder(g) }
+        screen = .welcome
+    }
+
+    // MARK: folder
+
+    func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose your NHL 24 game folder"
+        panel.message = "Choose the extracted NHL 24 folder (CUSA37933, version 1.60): the one with eboot.bin and sce_sys inside."
+        panel.prompt = "Choose"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        if let g = gameFolder { panel.directoryURL = URL(fileURLWithPath: g).deletingLastPathComponent() }
+        if panel.runModal() == .OK, let url = panel.url { setFolder(url.path) }
+    }
+
+    func setFolder(_ path: String) {
+        gameFolder = path
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: path + "/eboot.bin") || !fm.fileExists(atPath: path + "/sce_sys/param.sfo") {
+            folderCheck = FolderCheck(ok: false, message: "This folder has no eboot.bin and sce_sys inside. Choose the extracted game folder itself (usually named CUSA37933…).")
+            return
+        }
+        let v = appVersion(of: path)
+        if v == "01.60" {
+            folderCheck = FolderCheck(ok: true, message: "NHL 24, version 1.60")
+        } else {
+            folderCheck = FolderCheck(ok: false, message: "This is version \(v ?? "unknown"). 24mac needs NHL 24 version 1.60 (the base game with the 1.60 update merged in).")
+        }
+    }
+
+    // MARK: setup
+
+    func startSetup() {
+        guard let game = gameFolder, folderCheck.ok, !setupRunning else { return }
+        if gameIsRunning() {
+            failure = "NHL 24 is running. Quit it first, then set up again."
+            screen = .failed
+            return
+        }
+        phase = "Starting…"; detail = ""; progress = nil; progressText = ""
+        failure = ""; outputBuffer = ""; outputLines = []; cancelled = false
+        setupStart = Date(); elapsed = 0
+
+        let p = Process()
+        // perl setpgrp: setup.sh and everything it starts (ninja, clang) get their own process group,
+        // so Cancel can stop all of them at once.
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        p.arguments = ["-e", "setpgrp(0,0); exec @ARGV or die", "/bin/bash", Kit.setupScript,
+                       useHomebrew ? "--homebrew" : "--supplied", game]
+        p.currentDirectoryURL = Kit.dir
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        p.environment = env
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        p.standardInput = FileHandle.nullDevice
+        pipe.fileHandleForReading.readabilityHandler = { h in
+            let data = h.availableData
+            guard !data.isEmpty else { return }
+            let text = String(decoding: data, as: UTF8.self)
+            Task { @MainActor in Model.shared.consume(text) }
+        }
+        p.terminationHandler = { proc in
+            let status = proc.terminationStatus
+            Task { @MainActor in Model.shared.setupEnded(status) }
+        }
+        do {
+            try p.run()
+        } catch {
+            failure = "Could not start setup: \(error.localizedDescription)"
+            screen = .failed
+            return
+        }
+        setupProc = p
+        screen = .settingUp
+    }
+
+    func cancelSetup() {
+        guard let p = setupProc, p.isRunning else { return }
+        cancelled = true
+        kill(-p.processIdentifier, SIGTERM)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            if p.isRunning { kill(-p.processIdentifier, SIGKILL) }
+        }
+    }
+
+    private func consume(_ text: String) {
+        outputBuffer += text
+        while let nl = outputBuffer.firstIndex(of: "\n") {
+            let line = String(outputBuffer[..<nl])
+            outputBuffer.removeSubrange(...nl)
+            outputLines.append(line)
+            if outputLines.count > 400 { outputLines.removeFirst(100) }
+            if line.hasPrefix("==> ") {
+                phase = friendlyPhase(String(line.dropFirst(4)))
+                detail = ""
+                progress = nil
+                progressText = ""
+            } else if line.hasPrefix("ok: ") {
+                detail = String(line.dropFirst(4))
+            }
+        }
+    }
+
+    private func friendlyPhase(_ p: String) -> String {
+        if p.hasPrefix("Checking") { return "Checking this Mac" }
+        if p.hasPrefix("Building PS4Recomp") { return "Building PS4Recomp with Homebrew (a few minutes)" }
+        if p.hasPrefix("Finding") { return "Checking your game folder" }
+        if p.hasPrefix("Recompiling") {
+            return p.contains("an update") ? "Updating NHL 24 for this Mac (usually about a minute)"
+                                           : "Recompiling NHL 24 for this Mac (about 10 minutes)"
+        }
+        if p.hasPrefix("Done") { return "Done" }
+        return p
+    }
+
+    private func setupEnded(_ status: Int32) {
+        outputLines.append(outputBuffer)
+        outputBuffer = ""
+        setupProc = nil
+        if status == 0 && Kit.isBuilt {
+            try? FileManager.default.removeItem(atPath: Updates.rebuildMarker)
+            try? FileManager.default.removeItem(atPath: Updates.stagingDir)
+            if updateRebuild { updatedTo = Kit.version }
+            updateRebuild = false
+            justFinished = true
+            note = ""
+            NSSound(named: "Glass")?.play()
+            NSApp.requestUserAttention(.criticalRequest)
+            refresh()
+            return
+        }
+        updateRebuild = false
+        failedUpdate = false
+        if cancelled {
+            screen = .welcome
+            note = ""
+            return
+        }
+        let all = outputLines.joined(separator: "\n")
+        if let r = all.range(of: "SETUP STOPPED: ") {
+            failure = String(all[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            failure = "Setup stopped unexpectedly (code \(status)). The details are in setup.log."
+        }
+        screen = .failed
+    }
+
+    /// Every second: elapsed time, build progress from setup.log, and whether the game runs.
+    func tick() {
+        if setupRunning {
+            elapsed = Date().timeIntervalSince(setupStart)
+            if phase.contains("NHL 24 for this Mac") { readProgress() }
+        }
+        let running = (playProc?.isRunning ?? false) || ((tickCount % 3 == 0) ? gameIsRunning() : gameRunning)
+        tickCount += 1
+        if running != gameRunning { gameRunning = running }
+    }
+    private var tickCount = 0
+
+    private func readProgress() {
+        guard let fh = FileHandle(forReadingAtPath: Kit.setupLog) else { return }
+        defer { try? fh.close() }
+        let end = (try? fh.seekToEnd()) ?? 0
+        let start = end > 16384 ? end - 16384 : 0
+        try? fh.seek(toOffset: start)
+        guard let data = try? fh.readToEnd() else { return }
+        let tail = String(decoding: data, as: UTF8.self)
+        if tail.contains("compiling with clang directly") {
+            progress = nil
+            progressText = "Still working (a slower way, this can take a while)…"
+            return
+        }
+        guard let re = try? NSRegularExpression(pattern: #"\[(\d+)/(\d+)\]"#) else { return }
+        let ns = tail as NSString
+        if let m = re.matches(in: tail, range: NSRange(location: 0, length: ns.length)).last,
+           let a = Double(ns.substring(with: m.range(at: 1))), let b = Double(ns.substring(with: m.range(at: 2))), b > 0 {
+            progress = min(1, a / b)
+            progressText = "\(Int(a)) of \(Int(b)) steps"
+        }
+    }
+
+    // MARK: play
+
+    func play() {
+        guard !gameRunning, !setupRunning else { return }
+        note = ""
+        justFinished = false
+        let stamp = { () -> String in
+            let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"; return f.string(from: Date())
+        }()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = [Kit.playScript, stamp]
+        p.currentDirectoryURL = Kit.dir
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        p.standardInput = FileHandle.nullDevice
+        p.terminationHandler = { proc in
+            let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let status = proc.terminationStatus
+            Task { @MainActor in Model.shared.playEnded(status, out) }
+        }
+        do { try p.run() } catch {
+            note = "Could not start the game: \(error.localizedDescription)"
+            return
+        }
+        playProc = p
+        gameRunning = true
+    }
+
+    private func playEnded(_ status: Int32, _ out: String) {
+        playProc = nil
+        gameRunning = gameIsRunning()
+        if out.contains("frozen for") || out.contains("killing the game") {
+            note = "The game froze, so 24mac closed it to keep your Mac safe. If it keeps happening, send the newest file in the logs folder."
+        } else if status != 0 {
+            // play.sh's refusals, in plain words (its own text is written for Terminal users)
+            if out.contains("game data found") {
+                note = "The game didn't start: your game folder can't be found. Plug in its drive, or click Set Up Again and choose it."
+            } else if out.contains("this build needs") {
+                note = "The game didn't start: your game folder is not version 1.60 any more. Click Set Up Again and choose the 1.60 folder."
+            } else if out.contains("a build is running") {
+                note = "The game didn't start: a setup or build is running. Wait until it finishes."
+            } else if out.contains("already running") {
+                note = "NHL 24 is already running."
+            } else if out.contains("eboot.app is missing") {
+                note = "The game isn't set up yet. Click Set Up Again."
+            } else {
+                let msg = out.split(separator: "\n").last.map(String.init) ?? "code \(status)"
+                note = "The game didn't start: \(msg)"
+            }
+        } else {
+            note = ""
+        }
+        refresh()
+    }
+
+    // MARK: updates
+
+    func checkForUpdates(manual: Bool) {
+        guard let url = Updates.manifestURL else {
+            if manual { alert("Updates aren't set up in this copy of 24mac.", "") }
+            return
+        }
+        Task {
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.timeoutInterval = 15
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard code == 200 else {
+                    if manual { alert("24mac is up to date.", "No update has been published yet.") }
+                    return
+                }
+                let info = try JSONDecoder().decode(UpdateInfo.self, from: data)
+                guard info.isSigned else {
+                    // not made by the 24mac maintainer: never offered
+                    if manual { alert("24mac is up to date.", "An update was found but it isn't signed by 24mac, so it was ignored.") }
+                    return
+                }
+                if Updates.isNewer(info.version, than: Kit.version) {
+                    update = info
+                } else if manual {
+                    alert("24mac is up to date.", "You have the newest version, \(Kit.version).")
+                }
+            } catch {
+                if manual { alert("Couldn't check for updates.", error.localizedDescription) }
+            }
+        }
+    }
+
+    func installUpdate() {
+        guard let info = update, !setupRunning else { return }
+        if gameRunning || gameIsRunning() {
+            alert("Quit NHL 24 first.", "24mac can't update while the game is running.")
+            return
+        }
+        guard info.isSigned else {
+            failUpdate("This update isn't signed by 24mac, so it was not installed.")
+            return
+        }
+        guard let url = URL(string: info.url), Updates.allowed(url) else {
+            failUpdate("This update doesn't come from 24mac's own download page, so it was not installed.")
+            return
+        }
+        failedUpdate = false
+        updateStatus = "Downloading 24mac \(info.version)…"
+        updateProgress = 0
+        screen = .updating
+        let dest = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("24mac-update-\(info.version).zip")
+        Task {
+            do {
+                let dl = Downloader(dest: dest) { p in Task { @MainActor in Model.shared.updateProgress = p } }
+                let file = try await dl.download(url)
+                updateStatus = "Checking the download…"
+                updateProgress = nil
+                let hash = await Task.detached { Updates.sha256(of: file) }.value
+                guard hash?.lowercased() == info.sha256.lowercased() else {
+                    try? FileManager.default.removeItem(at: file)
+                    failUpdate("The download is damaged (its checksum doesn't match), so it was not installed. Try again later.")
+                    return
+                }
+                updateStatus = "Installing 24mac \(info.version)…"
+                try await Task.detached { try Updates.install(zip: file, version: info.version) }.value
+                try? FileManager.default.removeItem(at: file)
+                updateStatus = "Restarting 24mac…"
+                relaunch()
+            } catch {
+                failUpdate("The update failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func failUpdate(_ msg: String) {
+        failure = msg
+        failedUpdate = true
+        screen = .failed
+    }
+
+    /// Start the new 24mac.app and quit this (old) one.
+    private func relaunch() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1; /usr/bin/open -n \"$0\"", Kit.path("24mac.app")]
+        try? p.run()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { exit(0) }
+    }
+
+    private func alert(_ title: String, _ text: String) {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        a.runModal()
+    }
+
+    // MARK: misc
+
+    func openLogs() {
+        try? FileManager.default.createDirectory(atPath: Kit.logsDir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(URL(fileURLWithPath: Kit.logsDir))
+    }
+
+    func showSetupLog() {
+        if FileManager.default.fileExists(atPath: Kit.setupLog) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: Kit.setupLog))
+        }
+    }
+}
+
+// MARK: - Views
+
+struct Header: View {
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable().frame(width: 64, height: 64)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("24mac").font(.system(size: 26, weight: .bold))
+                Text("NHL 24 on your Mac" + (Kit.version.isEmpty ? "" : "  ·  v\(Kit.version)"))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+    }
+}
+
+struct ContentView: View {
+    @EnvironmentObject var m: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Header()
+            Divider()
+            Group {
+                switch m.screen {
+                case .brokenKit: BrokenKitView()
+                case .welcome: WelcomeView()
+                case .settingUp: SetupProgressView()
+                case .failed: FailedView()
+                case .ready: ReadyView()
+                case .gameMissing(let path): GameMissingView(path: path)
+                case .updating: UpdatingView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .padding(24)
+        .frame(width: 600, height: showsBanner ? 560 : 470)
+    }
+
+    var showsBanner: Bool { m.update != nil && (m.screen == .ready || m.screen == .welcome) }
+}
+
+/// "Update available" box, on the welcome and ready screens.
+struct UpdateBanner: View {
+    @EnvironmentObject var m: Model
+
+    var body: some View {
+        if let u = m.update {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "arrow.down.circle.fill").font(.title2).foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Update available: 24mac \(u.version)").font(.headline)
+                    if let n = u.notes, !n.isEmpty {
+                        Text(n).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text(Kit.isBuilt ? "Your game folder and saves are kept. The game is rebuilt afterwards (usually about a minute)."
+                                     : "Your game folder and saves are kept.")
+                        .font(.caption).foregroundStyle(.tertiary)
+                }
+                Spacer()
+                Button("Update Now") { m.installUpdate() }
+                    .disabled(m.gameRunning || m.setupRunning)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.blue.opacity(0.12)))
+        }
+    }
+}
+
+struct UpdatingView: View {
+    @EnvironmentObject var m: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(m.updateStatus).font(.title3.bold())
+            if let p = m.updateProgress {
+                ProgressView(value: p)
+            } else {
+                ProgressView().progressViewStyle(.linear)
+            }
+            Text("Your game folder and saves are not touched. 24mac restarts by itself when the update is installed.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+        }
+    }
+}
+
+struct BrokenKitView: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("24mac can't find its files", systemImage: "exclamationmark.triangle.fill")
+                .font(.title3.bold()).foregroundStyle(.orange)
+            if Kit.isTranslocated {
+                Text("macOS opened 24mac from a hidden temporary copy (it does this to downloaded apps), so 24mac can't see the files next to it. To fix it: in Finder, drag 24mac.app out of its folder onto the Desktop, drag it back into the 24mac folder, and open it again.")
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("24mac must stay inside its folder, next to setup.sh, play.sh and the engine folder. If you moved it out, put it back. If files are missing, unzip 24mac again.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(Kit.dir.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+    }
+}
+
+struct WelcomeView: View {
+    @EnvironmentObject var m: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            UpdateBanner()
+            Text("Let's set up NHL 24. This turns your own copy of the game into a Mac game. It takes about 10 minutes, once.")
+                .fixedSize(horizontal: false, vertical: true)
+
+            GroupBox {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("1.  Your game folder").font(.headline)
+                        Spacer()
+                        Button(m.gameFolder == nil ? "Choose Folder…" : "Change…") { m.chooseFolder() }
+                    }
+                    if let g = m.gameFolder {
+                        Text(g).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        Label(m.folderCheck.message, systemImage: m.folderCheck.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                            .foregroundStyle(m.folderCheck.ok ? .green : .red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("The extracted NHL 24 folder (CUSA37933, version 1.60), with eboot.bin and sce_sys inside.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }.padding(6)
+            }
+
+            if Kit.hasHomebrew {
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("2.  How to build").font(.headline)
+                        Picker("", selection: $m.useHomebrew) {
+                            Text("Homebrew (builds PS4Recomp with your Homebrew tools)").tag(true)
+                            Text("Supplied engine (ready-built, in this folder)").tag(false)
+                        }
+                        .pickerStyle(.radioGroup).labelsHidden()
+                    }.padding(6)
+                }
+            }
+
+            Spacer()
+            Text("24mac is an unofficial fan project, not affiliated with EA, the NHL, Sony or Apple. You need your own copy of the game; 24mac contains no game files.")
+                .font(.caption).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                if Kit.isBuilt {
+                    Button("Back") { m.refresh() }
+                }
+                Spacer()
+                Button("Start Setup") { m.startSetup() }
+                    .keyboardShortcut(.defaultAction)
+                    .controlSize(.large)
+                    .disabled(!m.folderCheck.ok)
+            }
+        }
+    }
+}
+
+struct SetupProgressView: View {
+    @EnvironmentObject var m: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(m.phase).font(.title3.bold())
+            if let p = m.progress {
+                ProgressView(value: p)
+            } else {
+                ProgressView().progressViewStyle(.linear)
+            }
+            HStack {
+                Text(m.progressText.isEmpty ? m.detail : m.progressText)
+                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Text(timeString(m.elapsed)).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Text("You can use your Mac meanwhile. Keep 24mac open until setup finishes.")
+                .font(.callout).foregroundStyle(.secondary)
+            Spacer()
+            HStack {
+                Button("Show Details") { m.showSetupLog() }
+                Spacer()
+                Button("Cancel Setup", role: .cancel) { m.cancelSetup() }
+            }
+        }
+    }
+
+    func timeString(_ t: TimeInterval) -> String {
+        let s = Int(t)
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+struct FailedView: View {
+    @EnvironmentObject var m: Model
+
+    var cltMissing: Bool { m.failure.contains("Command Line Tools are needed") }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(cltMissing ? "One more thing to install" : m.failedUpdate ? "Update stopped" : "Setup stopped",
+                  systemImage: cltMissing ? "arrow.down.circle.fill" : "exclamationmark.triangle.fill")
+                .font(.title3.bold())
+                .foregroundStyle(cltMissing ? .blue : .orange)
+            if cltMissing {
+                Text("24mac needs Apple's free Command Line Tools (the compiler). An install window from Apple should have opened: click Install and wait for it to finish (a few minutes). Then click Try Again.")
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView {
+                    Text(m.failure).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 200)
+            }
+            Spacer()
+            HStack {
+                Button("Show Details") { m.showSetupLog() }
+                Spacer()
+                Button("Back") {
+                    if m.failedUpdate { m.failedUpdate = false; m.refresh() } else { m.screen = .welcome }
+                }
+                Button("Try Again") { m.failedUpdate ? m.installUpdate() : m.startSetup() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!m.failedUpdate && !m.folderCheck.ok)
+            }
+        }
+    }
+}
+
+struct ReadyView: View {
+    @EnvironmentObject var m: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            UpdateBanner()
+            if m.justFinished {
+                VStack(spacing: 4) {
+                    Label(m.updatedTo.map { "Updated to 24mac \($0)!" } ?? "Setup is done! NHL 24 is ready.",
+                          systemImage: "checkmark.circle.fill")
+                        .font(.title3.bold()).foregroundStyle(.green)
+                    Text(m.updatedTo != nil ? "Click Play below to start." :
+                            "Click Play below to start. From now on, just open 24mac and click Play.")
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            Spacer()
+            HStack {
+                Spacer()
+                Button(action: { m.play() }) {
+                    Label(m.gameRunning ? "NHL 24 is running" : "Play", systemImage: m.gameRunning ? "hockey.puck.fill" : "play.fill")
+                        .font(.title2.bold())
+                        .frame(width: 280, height: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+                .disabled(m.gameRunning)
+                Spacer()
+            }
+            if !m.note.isEmpty {
+                Text(m.note).foregroundStyle(.secondary).frame(maxWidth: .infinity).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(m.gameRunning ? "Quit the game with ⌘Q. Controllers work over Bluetooth or USB." :
+                        "Controllers work over Bluetooth or USB. Quit the game with ⌘Q.")
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity).multilineTextAlignment(.center)
+            }
+            Spacer()
+            Divider()
+            HStack {
+                Button("Open Logs Folder") { m.openLogs() }
+                Spacer()
+                Button("Set Up Again…") { m.goToSetup() }.disabled(m.gameRunning)
+            }
+        }
+    }
+}
+
+struct GameMissingView: View {
+    @EnvironmentObject var m: Model
+    let path: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Can't find your game folder", systemImage: "externaldrive.badge.questionmark")
+                .font(.title3.bold()).foregroundStyle(.orange)
+            Text("NHL 24 was set up from this folder, which isn't there right now:")
+            Text(path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            Text("If it's on an external drive, plug it in and click Check Again. If you moved it, set up again with its new location.")
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            HStack {
+                Spacer()
+                Button("Set Up Again…") { m.gameFolder = nil; m.folderCheck = FolderCheck(); m.screen = .welcome }
+                Button("Check Again") { m.refresh() }.keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+}
+
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let running = MainActor.assumeIsolated { Model.shared.setupRunning }
+        guard running else { return .terminateNow }
+        let a = NSAlert()
+        a.messageText = "Setup is still running"
+        a.informativeText = "Quitting stops setup. You can start it again later."
+        a.addButton(withTitle: "Keep Running")
+        a.addButton(withTitle: "Stop and Quit")
+        if a.runModal() == .alertSecondButtonReturn {
+            MainActor.assumeIsolated { Model.shared.cancelSetup() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { NSApp.reply(toApplicationShouldTerminate: true) }
+            return .terminateLater
+        }
+        return .terminateCancel
+    }
+}
+
+@main
+struct TwentyFourMacApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+
+    init() {
+        // before any window: if macOS runs us from a hidden copy, reopen from the real folder
+        if Translocation.relaunchFromRealFolderIfNeeded() { exit(0) }
+    }
+    @StateObject private var model = Model.shared
+
+    var body: some Scene {
+        Window("24mac", id: "main") {
+            ContentView().environmentObject(model)
+        }
+        .windowResizability(.contentSize)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { Model.shared.checkForUpdates(manual: true) }
+            }
+        }
+    }
+}

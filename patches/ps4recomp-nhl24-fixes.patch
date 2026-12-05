@@ -1,0 +1,3741 @@
+diff --git a/3rdparty/gcn-recompiler/src/api/gcn_msl.cpp b/3rdparty/gcn-recompiler/src/api/gcn_msl.cpp
+index 92f4aad..3cdb9c4 100644
+--- a/3rdparty/gcn-recompiler/src/api/gcn_msl.cpp
++++ b/3rdparty/gcn-recompiler/src/api/gcn_msl.cpp
+@@ -3,6 +3,7 @@
+ //
+ // SPIR-V -> MSL via SPIRV-Cross (vendored at PS4Recomp/3rdparty/spirv-cross).
+ 
++#include <cctype>
+ #include "api/gcn_msl.h"
+ 
+ #include <algorithm>
+@@ -287,6 +288,43 @@ static void KeepBallotsInPlace(std::string& msl, bool fragment) {
+                            "    simd_vote vote = simd_ballot(spvBallotValue);");
+ }
+ 
++// The same for the any/all votes of non-fragment shaders (NHL 19, CUSA11116): the wave64 emulation
++// decides every loop exit with simd_any of a value that is true in the lanes still running, and a
++// copy the compiler may read before the loop leaves a loop that never ends on the host (CS
++// 0x99257f00 ran to the loop budget on every invocation, seconds per dispatch, then a black scene
++// with a small budget). A volatile copy keeps each vote at its place in the loop.
++[[maybe_unused]] static void KeepVotesInPlace(std::string& msl, bool fragment) {
++    if (fragment) {
++        return; // helper lanes: see KeepBallotsInPlace
++    }
++    if (msl.find("simd_any(") == std::string::npos && msl.find("simd_all(") == std::string::npos) {
++        return;
++    }
++    std::string out;
++    out.reserve(msl.size() + 256);
++    for (size_t i = 0; i < msl.size();) {
++        const bool any = msl.compare(i, 9, "simd_any(") == 0;
++        const bool all = !any && msl.compare(i, 9, "simd_all(") == 0;
++        const bool word_start = i == 0 || !(std::isalnum((unsigned char)msl[i - 1]) || msl[i - 1] == '_');
++        if ((any || all) && word_start) {
++            out += any ? "spvAnyInPlace(" : "spvAllInPlace(";
++            i += 9;
++        } else {
++            out += msl[i++];
++        }
++    }
++    const std::string helpers =
++        "static inline bool spvAnyInPlace(bool value) { volatile bool v = value; return simd_any(v); }\n"
++        "static inline bool spvAllInPlace(bool value) { volatile bool v = value; return simd_all(v); }\n";
++    const std::string ns = "using namespace metal;\n";
++    const size_t at = out.find(ns);
++    if (at == std::string::npos) {
++        throw spirv_cross::CompilerError("KeepVotesInPlace: no 'using namespace metal;'");
++    }
++    out.insert(at + ns.size(), "\n" + helpers);
++    msl.swap(out);
++}
++
+ static bool MakeTessEvalPull(const std::string& patch_msl, std::string& out, std::string& err) {
+     out = patch_msl;
+     const size_t attr = out.find("[[ patch(");
+@@ -532,6 +570,7 @@ bool ConvertOnce(const std::vector<uint32_t>& spirv, const gcn_msl_options& opt,
+     }
+     out = msl.compile();
+     KeepBallotsInPlace(out, msl.get_execution_model() == spv::ExecutionModelFragment);
++    // NHL19 run 6: made CS 0x99257f00 hang sooner (boot) - disabled. KeepVotesInPlace(out, msl.get_execution_model() == spv::ExecutionModelFragment);
+     if (role == StageRole::TessVertex) {
+         TakeStageInRegionFromBuffer(out);
+     }
+diff --git a/3rdparty/gcn-recompiler/src/api/gcn_spirv_geometry.cpp b/3rdparty/gcn-recompiler/src/api/gcn_spirv_geometry.cpp
+index a6a411b..3ba7fc7 100644
+--- a/3rdparty/gcn-recompiler/src/api/gcn_spirv_geometry.cpp
++++ b/3rdparty/gcn-recompiler/src/api/gcn_spirv_geometry.cpp
+@@ -1130,6 +1130,15 @@ std::string PassThroughSource(const GeometryInfo& info, std::span<const StageInp
+                             input.components == 1 ? scalar : type, value);
+     }
+     std::string source = "#include <metal_stdlib>\nusing namespace metal;\n\n";
++    // Pixel shaders that read GCN's I/J barycentrics take them at locations 120.. (see
++    // BaryInputLocation); without them Metal refuses the pipeline ("Fragment input(s)
++    // user(locn120) ... not written by vertex shader") and the draw is skipped (NHL 19's colour
++    // grading pass, a black scene). Record indices of a strip's vertices are consecutive, so
++    // vid % 3 gives every triangle the three corners; GCN's I and J weigh corners 1 and 2.
++    for (u32 q = 0; q < 6; ++q) {
++        members += fmt::format("    float2 bary{} [[user(locn{})]];\n", q, 120 + q);
++        body += fmt::format("    o.bary{} = float2(vid % 3u == 1u ? 1.0f : 0.0f, vid % 3u == 2u ? 1.0f : 0.0f);\n", q);
++    }
+     if (info.layer) {
+         members += "    uint layer [[render_target_array_index]];\n";
+         body += fmt::format("    o.layer = r[{}];\n", (info.varyings.size() + 1) * 4);
+diff --git a/pkg/cli/toolpaths.go b/pkg/cli/toolpaths.go
+index b7388ae..147b271 100644
+--- a/pkg/cli/toolpaths.go
++++ b/pkg/cli/toolpaths.go
+@@ -86,7 +86,8 @@ func fileExists(p string) bool {
+ 	return err == nil
+ }
+ 
+-// findFFmpeg returns the compiler and linker flags for FFmpeg: pkg-config, then Homebrew.
++// findFFmpeg returns the compiler and linker flags for FFmpeg: a bundled static copy next to the
++// engine, then pkg-config, then Homebrew.
+ // It returns nil, nil when none is found.
+ func findFFmpeg() (cflags, libs []string) {
+ 	return ffmpegIn(exeDirs(), func(args ...string) ([]byte, error) {
+@@ -96,6 +97,28 @@ func findFFmpeg() (cflags, libs []string) {
+ 
+ func ffmpegIn(dirs []string, pkgConfig func(args ...string) ([]byte, error), brewDir string) (cflags, libs []string) {
+ 	modules := []string{"libavformat", "libavcodec", "libswscale", "libswresample", "libavutil"}
++	// A bundled static FFmpeg next to the engine (3rdparty/ffmpeg/{include,lib}), like FreeType's,
++	// comes first: a self-contained engine then needs no Homebrew, and the game links it in.
++	for _, d := range dirs {
++		for _, ff := range []string{filepath.Join(d, "3rdparty", "ffmpeg"), filepath.Join(d, "..", "3rdparty", "ffmpeg")} {
++			if !fileExists(filepath.Join(ff, "include", "libavcodec", "avcodec.h")) {
++				continue
++			}
++			var static []string
++			for _, m := range modules {
++				a := filepath.Join(ff, "lib", m+".a")
++				if !fileExists(a) {
++					static = nil
++					break
++				}
++				static = append(static, a)
++			}
++			if static == nil {
++				continue
++			}
++			return []string{"-I" + filepath.Join(ff, "include")}, append(static, "-lm")
++		}
++	}
+ 	if out, err := pkgConfig(append([]string{"--cflags"}, modules...)...); err == nil {
+ 		cflags = strings.Fields(string(out))
+ 	} else if fileExists(filepath.Join(brewDir, "include")) {
+diff --git a/pkg/disasm/cfg.go b/pkg/disasm/cfg.go
+index 42c0642..ca0c934 100644
+--- a/pkg/disasm/cfg.go
++++ b/pkg/disasm/cfg.go
+@@ -3,6 +3,7 @@ package disasm
+ import (
+ 	"debug/elf"
+ 	"fmt"
++	"os"
+ 	"slices"
+ 	"strings"
+ 
+@@ -43,6 +44,10 @@ type Function struct {
+ 	// inside the function (they are caller-saved), so only then must the lifter keep the upper
+ 	// halves it uses as scratch registers.
+ 	UsesYmm bool
++	// RbpData: the function writes RBP with something other than its own frame address
++	// (MOV RBP, RSP / LEA RBP, [RSP+d] / POP RBP), i.e. it uses RBP as a general register, so an
++	// RBP-relative access may reach shared memory and must keep x86 ordering (lifter TSO).
++	RbpData bool
+ }
+ 
+ // CapHitInfo records diagnostic information about a function decode that hit safety caps.
+@@ -659,6 +664,7 @@ func (d *Disassembler) disasmLinearFunction(entryAddr uint64, size uint64) (*Fun
+ 	}
+ 
+ 	fn.UsesYmm = usesYmm(fn)
++	fn.RbpData = rbpData(fn)
+ 	d.analyzeBlockFlagLiveness(fn)
+ 	if !d.SkipFlagLiveness {
+ 		analyzeCarryOverflowLiveness(fn, d.isTailCallTarget)
+@@ -911,8 +917,9 @@ func (d *Disassembler) disasmBranchFollowing(entryAddr uint64) (*Function, []uin
+ 	maxFnInsts := 32768
+ 	if d.elf != nil && d.elf.InUnwindScope(entryAddr) {
+ 		// Functions backed by unwind metadata have an explicit upper bound (fnEnd).
+-		// Allow larger instruction limits for monolithic engine dispatchers.
+-		maxFnInsts = 131072
++		// Allow larger instruction limits for monolithic engine dispatchers
++		// (NHL 24's fn_28c8700 spans about 1 MB of code).
++		maxFnInsts = 1 << 20
+ 	}
+ 	fnEnd := d.functionEnd(entryAddr, 0)
+ 	inside := func(addr uint64) bool {
+@@ -1196,6 +1203,7 @@ func (d *Disassembler) disasmBranchFollowing(entryAddr uint64) (*Function, []uin
+ 	fn.EndAddr = maxEnd
+ 
+ 	fn.UsesYmm = usesYmm(fn)
++	fn.RbpData = rbpData(fn)
+ 	d.analyzeBlockFlagLiveness(fn)
+ 	if !d.SkipFlagLiveness {
+ 		analyzeCarryOverflowLiveness(fn, d.isTailCallTarget)
+@@ -1301,6 +1309,51 @@ func isJcc(op x86asm.Op) bool {
+ }
+ 
+ // usesYmm reports whether an instruction of fn names a YMM register.
++func rbpData(fn *Function) bool {
++	// Fix 15 (x86 ordering for RBP-relative accesses when RBP is a data register) is off by
++	// default: the NHL 24 A/B run (RESUME.md "Run ab14") livelocked only with it. Build with
++	// PS4RECOMP_RBP_TSO=1 to turn it on.
++	if os.Getenv("PS4RECOMP_RBP_TSO") != "1" {
++		return false
++	}
++	isRbp := func(a x86asm.Arg) bool {
++		r, ok := a.(x86asm.Reg)
++		return ok && (r == x86asm.RBP || r == x86asm.EBP || r == x86asm.BP || r == x86asm.BPB)
++	}
++	for _, b := range fn.Blocks {
++		for _, in := range b.Insts {
++			args := in.Inst.Args
++			if args[0] == nil {
++				continue
++			}
++			switch in.Inst.Op {
++			case x86asm.PUSH, x86asm.CMP, x86asm.TEST, x86asm.POP:
++				continue // POP RBP restores the caller's frame pointer
++			case x86asm.XCHG, x86asm.XADD:
++				if isRbp(args[0]) || isRbp(args[1]) {
++					return true
++				}
++				continue
++			}
++			if !isRbp(args[0]) {
++				continue
++			}
++			if in.Inst.Op == x86asm.MOV {
++				if r, ok := args[1].(x86asm.Reg); ok && r == x86asm.RSP {
++					continue
++				}
++			}
++			if in.Inst.Op == x86asm.LEA {
++				if m, ok := args[1].(x86asm.Mem); ok && m.Base == x86asm.RSP && m.Index == 0 {
++					continue
++				}
++			}
++			return true
++		}
++	}
++	return false
++}
++
+ func usesYmm(fn *Function) bool {
+ 	for _, b := range fn.Blocks {
+ 		for _, in := range b.Insts {
+diff --git a/pkg/disasm/jumptable.go b/pkg/disasm/jumptable.go
+index 2f0d757..0156714 100644
+--- a/pkg/disasm/jumptable.go
++++ b/pkg/disasm/jumptable.go
+@@ -491,6 +491,67 @@ func copiedFrom(window []Instruction, at int, idxReg, src x86asm.Reg) bool {
+ 	return false
+ }
+ 
++// equalAfterMasks reports whether registers a and b hold the same value at window[at] because
++// one was copied from the other and both were then masked with the same AND immediate, so a
++// bounds check on b also bounds a. Clang emits this for a switch on a bitfield:
++//
++//	mov eax, ecx; and ecx, 0x1f; and al, 0x1f; cmp al, 4; ja default; ... movsxd rcx, [rax+4*rcx]
++//
++// Without it the table length came from `and ecx, 0x1f` (32 entries) and the scan ran into the
++// neighbouring tables (NHL 19 fn 0x2c5b2e0: eight 5-entry switches in a row).
++func equalAfterMasks(window []Instruction, at int, a, b x86asm.Reg) bool {
++	if gprFamily(a) == 0 || gprFamily(b) == 0 || sameGPR(a, b) {
++		return false
++	}
++	var maskA, maskB int64 = -1, -1
++	for k := at - 1; k >= 0; k-- {
++		inst := window[k].Inst
++		ma, mb := modifiesReg(inst, a), modifiesReg(inst, b)
++		if !ma && !mb {
++			continue
++		}
++		if inst.Op == x86asm.AND {
++			d, ok := inst.Args[0].(x86asm.Reg)
++			imm, okImm := instImm(inst.Args[1])
++			if !ok || !okImm || imm <= 0 || imm > 0xff {
++				return false
++			}
++			switch {
++			case sameGPR(d, a) && maskA < 0:
++				maskA = imm
++			case sameGPR(d, b) && maskB < 0:
++				maskB = imm
++			default:
++				return false
++			}
++			continue
++		}
++		if inst.Op == x86asm.MOV {
++			d, ok1 := inst.Args[0].(x86asm.Reg)
++			s, ok2 := inst.Args[1].(x86asm.Reg)
++			// a full 32/64-bit copy between the two families
++			if ok1 && ok2 && regBits(d) >= 32 && regBits(s) >= 32 &&
++				((sameGPR(d, a) && sameGPR(s, b)) || (sameGPR(d, b) && sameGPR(s, a))) {
++				return maskA > 0 && maskA == maskB
++			}
++		}
++		return false
++	}
++	return false
++}
++
++func regBits(r x86asm.Reg) int {
++	switch {
++	case r >= x86asm.RAX && r <= x86asm.R15:
++		return 64
++	case r >= x86asm.EAX && r <= x86asm.R15L:
++		return 32
++	case r >= x86asm.AX && r <= x86asm.R15W:
++		return 16
++	}
++	return 8
++}
++
+ // boundHoldsOnEdge reports whether the bounds check that a conditional jump `last` makes
+ // (switchTableCountKill: ja/jae jump when the index is out of range, jb/jbe when it is in range)
+ // holds on the edge from its block to the block at child. Other instructions bound nothing by
+@@ -639,7 +700,7 @@ func switchTableCountKill(window []Instruction, idxReg x86asm.Reg) (int, bool, x
+ 				if prev.Op != x86asm.CMP && (!above || prev.Op != x86asm.SUB) {
+ 					break
+ 				}
+-				if r, ok := prev.Args[0].(x86asm.Reg); ok && (sameGPR(r, cand) || copiedFrom(window, j, cand, r)) {
++				if r, ok := prev.Args[0].(x86asm.Reg); ok && (sameGPR(r, cand) || copiedFrom(window, j, cand, r) || equalAfterMasks(window, j, cand, r)) {
+ 					if imm, ok := instImm(prev.Args[1]); ok && imm >= 0 && imm < maxJumpTableEntries {
+ 						n := int(imm)
+ 						if inst.Op == x86asm.JA || inst.Op == x86asm.JBE {
+diff --git a/pkg/disasm/jumptable_maskcopy_test.go b/pkg/disasm/jumptable_maskcopy_test.go
+new file mode 100644
+index 0000000..786859f
+--- /dev/null
++++ b/pkg/disasm/jumptable_maskcopy_test.go
+@@ -0,0 +1,38 @@
++package disasm
++
++import (
++	"testing"
++
++	"golang.org/x/arch/x86/x86asm"
++)
++
++// NHL 19 fn 0x2c5b2e0: the bound is checked on AL, the table is indexed with RCX, and both were
++// masked with 0x1f after `mov eax, ecx`. The table has 5 entries, not 32.
++func TestSwitchCountMaskedCopy(t *testing.T) {
++	code := [][]byte{
++		{0x89, 0xc8},                   // mov eax, ecx
++		{0x83, 0xe1, 0x1f},             // and ecx, 0x1f
++		{0x24, 0x1f},                   // and al, 0x1f
++		{0x3c, 0x04},                   // cmp al, 4
++		{0x77, 0x1c},                   // ja +0x1c
++		{0x48, 0x8d, 0x05, 0, 0, 0, 0}, // lea rax, [rip]
++	}
++	var window []Instruction
++	addr := uint64(0x1000)
++	for _, b := range code {
++		in, err := x86asm.Decode(b, 64)
++		if err != nil {
++			t.Fatal(err)
++		}
++		window = append(window, Instruction{Address: addr, Inst: in})
++		addr += uint64(in.Len)
++	}
++	if n := switchTableCount(window, x86asm.RCX); n != 5 {
++		t.Fatalf("count = %d, want 5", n)
++	}
++	// different masks: no proof of equality, falls back to the AND on the index (32)
++	window[2].Inst.Args[1] = x86asm.Imm(0x0f)
++	if n := switchTableCount(window, x86asm.RCX); n != 32 {
++		t.Fatalf("count with different masks = %d, want 32", n)
++	}
++}
+diff --git a/pkg/emitter/shims.go b/pkg/emitter/shims.go
+index 64b5808..efb355a 100644
+--- a/pkg/emitter/shims.go
++++ b/pkg/emitter/shims.go
+@@ -37,7 +37,6 @@ var shimAliases = map[string]string{
+ 	"_longjmp":   "shim_guest_nonlocal_jump",
+ 	"siglongjmp": "shim_guest_nonlocal_jump",
+ 	// Direct Memory & VMM
+-	"sceKernelMapDirectMemory2":       "shim_sceKernelMapDirectMemory",
+ 	"sceKernelMapNamedDirectMemory":   "shim_sceKernelMapDirectMemory",
+ 	"sceKernelMapNamedFlexibleMemory": "shim_sceKernelMapNamedFlexibleMemory",
+ 	"sceKernelReserveVirtualRange":    "shim_sceKernelReserveVirtualRange",
+@@ -391,6 +390,7 @@ var shimAliases = map[string]string{
+ 	"crb5j7mkk1c": "shim__is_signal_return",
+ 	"djxxOmW6-aw": "shim___progname",
+ 	"FJmglmTMdr4": "shim_getargv",
++	"iKJMWrAumPE": "shim_getargc",
+ 	"k+AXqu2-eBc": "shim_getpagesize",
+ 	"lbQKqsERhtE": "shim_sceDiscMapIsRequestOnHDD",
+ 	"fJgP+wqifno": "shim_Func_7C980FFB0AA27E7A",
+@@ -1322,6 +1322,8 @@ var knownDirectShims = []string{
+ 	// libkernel/ps4_kernel_sys.c)
+ 	"sceKernelSetFsstParam",
+ 	"sceKernelBatchMap",
++	"sceKernelBatchMap2",
++	"sceKernelMapDirectMemory2",
+ 	"sceKernelMtypeprotect",
+ 	"sem_timedwait",
+ 	// libSceMusicPlayerService (libSceMusicPlayerService/ps4_music_player_service.c)
+@@ -2500,6 +2502,7 @@ var knownDirectShims = []string{
+ 	"_is_signal_return",
+ 	"__progname",
+ 	"getargv",
++	"getargc",
+ 	"getpagesize",
+ 	"sceDiscMapIsRequestOnHDD",
+ 	"Func_7C980FFB0AA27E7A",
+diff --git a/pkg/lifter/arm64_exec_nhl19_test.go b/pkg/lifter/arm64_exec_nhl19_test.go
+new file mode 100644
+index 0000000..c335c93
+--- /dev/null
++++ b/pkg/lifter/arm64_exec_nhl19_test.go
+@@ -0,0 +1,72 @@
++package lifter
++
++import (
++	"fmt"
++	"testing"
++
++	"golang.org/x/arch/x86/x86asm"
++)
++
++// MMX/SSE instructions NHL 19 needed (PSHUFW, PSADBW, PMADDWD, PADDUSW, PSUBSW, PSUBUSW on MMX
++// registers; MPSADBW and the word saturating ops on XMM), checked against x86 under Rosetta 2.
++func TestExecNhl19MmxSse(t *testing.T) {
++	src := make([]byte, 32)
++	for i := range src {
++		src[i] = byte(i*37 + 11) // varied bytes, words with high bits set for saturation
++	}
++	src[1], src[3], src[9], src[11] = 0x7f, 0x80, 0xff, 0x7f
++	var cases []execCase
++	cases = append(cases, execCase{
++		name: "mmx",
++		code: []string{
++			"0f6f07", "0f6f4f08", // movq mm0, [rdi]; movq mm1, [rdi+8]
++			"0ff6c1", "0f7f4740", // psadbw mm0, mm1; movq [rdi+0x40], mm0
++			"0f6f17", "0ff55708", "0f7f5748", // movq mm2, [rdi]; pmaddwd mm2, [rdi+8]; movq [rdi+0x48], mm2
++			"0f6f1f", "0fddd9", "0f7f5f50", // paddusw mm3, mm1
++			"0f6f27", "0fe9e1", "0f7f6758", // psubsw mm4, mm1
++			"0f6f2f", "0fd9e9", "0f7f6f60", // psubusw mm5, mm1
++			"0f70f11b", "0f7f7768", // pshufw mm6, mm1, 0x1b
++			"0f777",
++		},
++		regs: map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x100},
++		mem:  map[int][]byte{0x100: src},
++	})
++	cases[0].code[len(cases[0].code)-1] = "0f77" // emms
++	cases = append(cases, execCase{
++		name: "mmx pandn pextrw movdq2q movq2dq",
++		code: []string{
++			"0f6f4f08", "0f6f1f", "0fdfd9", "0f7f5f40", // pandn mm3, mm1
++			"0fc5d102", "895748", // pextrw edx, mm1, 2; mov [rdi+0x48], edx
++			"f30f6f7710", "f20fd6d6", "0f7f5750", // movdq2q mm2, xmm6
++			"f30f6f3f", "f30fd6f9", "f30f7f7f60", // movq2dq xmm7, mm1
++			"0f77",
++		},
++		regs: map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x100, x86asm.RDX: 0xffffffffffffffff},
++		mem:  map[int][]byte{0x100: src},
++	})
++	cases = append(cases, execCase{
++		name: "xmm saturating words",
++		code: []string{
++			"f30f6f5710",                         // movdqu xmm2, [rdi+0x10]
++			"f30f6f1f", "660fddda", "f30f7f5f70", // paddusw xmm3, xmm2
++			"f30f6f27", "660fe9e2", "f30f7fa780000000", // psubsw xmm4, xmm2
++			"f30f6f2f", "660fd9ea", "f30f7faf90000000", // psubusw xmm5, xmm2
++		},
++		regs: map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x100},
++		mem:  map[int][]byte{0x100: src},
++	})
++	for imm := 0; imm < 8; imm++ {
++		ib := fmt.Sprintf("%02x", imm)
++		cases = append(cases, execCase{
++			name: "mpsadbw imm=" + ib,
++			code: []string{
++				"f30f6f0f", "f30f6f5710", // movdqu xmm1, [rdi]; movdqu xmm2, [rdi+0x10]
++				"660f3a42ca" + ib, "f30f7f4f40", // mpsadbw xmm1, xmm2, imm; movdqu [rdi+0x40], xmm1
++				"f30f6f1f", "660f3a425f10" + ib, "f30f7f5f50", // mpsadbw xmm3, [rdi+0x10], imm
++			},
++			regs: map[x86asm.Reg]uint64{x86asm.RDI: execMemBase + 0x100},
++			mem:  map[int][]byte{0x100: src},
++		})
++	}
++	runExecCases(t, cases)
++}
+diff --git a/pkg/lifter/arm64_exec_nhl24scan_test.go b/pkg/lifter/arm64_exec_nhl24scan_test.go
+new file mode 100644
+index 0000000..0ec6bcd
+--- /dev/null
++++ b/pkg/lifter/arm64_exec_nhl24scan_test.go
+@@ -0,0 +1,377 @@
++package lifter
++
++import (
++	"bufio"
++	"encoding/binary"
++	"fmt"
++	"math"
++	"os"
++	"sort"
++	"strconv"
++	"strings"
++	"testing"
++
++	"ps4-recomp/pkg/disasm"
++	"ps4-recomp/pkg/elfloader"
++
++	"golang.org/x/arch/x86/x86asm"
++)
++
++// TestExecGameVectorScan checks the vector instructions of a real game against x86 under
++// Rosetta 2: every distinct form (opcode, operand kinds, immediate) found at the addresses in
++// $SCAN_ADDRS (one hex address per line) of the ELF $SCAN_ELF, up to $SCAN_PER (default 2)
++// instances each, on three data sets. All 16 YMM registers are loaded before the instruction
++// and stored after it. Debug tool, skipped unless SCAN_ELF is set.
++func TestExecGameVectorScan(t *testing.T) {
++	elfPath, addrPath := os.Getenv("SCAN_ELF"), os.Getenv("SCAN_ADDRS")
++	if elfPath == "" || addrPath == "" {
++		t.Skip("set SCAN_ELF and SCAN_ADDRS")
++	}
++	execSkip(t)
++	per := 2
++	if v, err := strconv.Atoi(os.Getenv("SCAN_PER")); err == nil && v > 0 {
++		per = v
++	}
++	le, err := elfloader.LoadELF(elfPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	img, lo := le.MemoryImage, le.MinVAddr
++	f, err := os.Open(addrPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer f.Close()
++
++	seen := map[string]int{}
++	type site struct {
++		addr uint64
++		inst x86asm.Inst
++		b    []byte
++		key  string
++	}
++	var sites []site
++	skipped := map[string]int{}
++	traps := map[string]uint64{}
++	sc := bufio.NewScanner(f)
++	for sc.Scan() {
++		a, err := strconv.ParseUint(strings.TrimPrefix(strings.TrimSpace(sc.Text()), "0x"), 16, 64)
++		if err != nil || a < lo || a-lo+16 > uint64(len(img)) {
++			continue
++		}
++		b := img[a-lo : a-lo+16]
++		inst, err := disasm.Decode(b)
++		if err != nil {
++			continue
++		}
++		key, why := scanFormKey(inst)
++		if why != "" {
++			skipped[why]++
++			continue
++		}
++		if seen[key] >= per {
++			continue
++		}
++		if _, ok := traps[key]; ok {
++			continue
++		}
++		if scanTraps(inst, a) {
++			traps[key] = a
++			continue
++		}
++		seen[key]++
++		sites = append(sites, site{a, inst, append([]byte(nil), b[:inst.Len]...), key})
++	}
++	t.Logf("%d forms, %d sites; skipped %v", len(seen), len(sites), skipped)
++	if len(traps) > 0 {
++		var ks []string
++		for k, a := range traps {
++			ks = append(ks, fmt.Sprintf("%s @%#x", k, a))
++		}
++		sort.Strings(ks)
++		t.Logf("%d forms lift to an unsupported-instruction trap:\n  %s", len(ks), strings.Join(ks, "\n  "))
++	}
++
++	var cases []execCase
++	for _, s := range sites {
++		for ds := 0; ds < 3; ds++ {
++			if c, ok := scanCase(s.addr, s.inst, s.b, ds); ok {
++				cases = append(cases, c)
++			}
++		}
++	}
++	chunk := 300
++	for i := 0; i < len(cases); i += chunk {
++		j := i + chunk
++		if j > len(cases) {
++			j = len(cases)
++		}
++		part := cases[i:j]
++		t.Run(fmt.Sprintf("chunk%04d", i/chunk), func(t *testing.T) { runExec(t, part, nil) })
++	}
++}
++
++// scanFormKey names the instruction's form, or says why it is not tested.
++func scanFormKey(inst x86asm.Inst) (string, string) {
++	for _, p := range inst.Prefix {
++		if p == 0 {
++			break
++		}
++		if p&0xff == 0x67 {
++			return "", "addr32"
++		}
++	}
++	k := []string{inst.Op.String()}
++	vec := false
++	for _, arg := range inst.Args {
++		if arg == nil {
++			break
++		}
++		switch a := arg.(type) {
++		case x86asm.Reg:
++			switch {
++			case a >= x86asm.X0 && a <= x86asm.X15:
++				k = append(k, "x")
++				vec = true
++			case a >= x86asm.Y0 && a <= x86asm.Y15:
++				k = append(k, "y")
++				vec = true
++			case a >= x86asm.RAX && a <= x86asm.R15:
++				if a == x86asm.RSP {
++					return "", "rsp"
++				}
++				k = append(k, "r64")
++			case a >= x86asm.EAX && a <= x86asm.R15L:
++				if a == x86asm.ESP {
++					return "", "rsp"
++				}
++				k = append(k, "r32")
++			case a >= x86asm.AX && a <= x86asm.R15W:
++				k = append(k, "r16")
++			case a >= x86asm.AL && a <= x86asm.R15B:
++				k = append(k, "r8")
++			default:
++				return "", "reg " + a.String()
++			}
++		case x86asm.Mem:
++			if a.Segment != 0 || a.Base == x86asm.RIP || a.Base == x86asm.RSP || a.Index == x86asm.RSP ||
++				(a.Base != 0 && a.Base == a.Index) || a.Base == 0 {
++				return "", "mem"
++			}
++			k = append(k, fmt.Sprintf("m%d", inst.MemBytes))
++		case x86asm.Imm:
++			k = append(k, fmt.Sprintf("i%#x", uint64(a)))
++		default:
++			return "", "arg"
++		}
++	}
++	if !vec {
++		return "", "novec"
++	}
++	if inst.Prefix[0]&0xff == 0xf0 { // LOCK
++		return "", "lock"
++	}
++	return strings.Join(k, " "), ""
++}
++
++func scanTraps(inst x86asm.Inst, addr uint64) bool {
++	fn := &disasm.Function{EntryAddr: addr, Blocks: map[uint64]*disasm.BasicBlock{}}
++	lines, err := NewArm64Lifter(nil).LiftInstructionToBuf(disasm.Instruction{Address: addr, Inst: inst},
++		addr+uint64(inst.Len), fn, nil)
++	if err != nil {
++		return true
++	}
++	for _, ln := range lines {
++		if strings.Contains(ln, "_recomp_unsupported") {
++			return true
++		}
++	}
++	return false
++}
++
++const (
++	scanMemAt = 0x400  // the instruction's memory operand
++	scanInit  = 0x1000 // ymm0..15 before
++	scanOut   = 0x1200 // ymm0..15 after
++)
++
++// vmovdquYmm encodes vmovdqu ymm<y>, [base+disp32] (store=false) or the store.
++func vmovdquYmm(y int, base x86asm.Reg, disp int32, store bool) string {
++	bn := int(base - x86asm.RAX)
++	b1 := byte(0x01)
++	if y < 8 {
++		b1 |= 0x80
++	}
++	b1 |= 0x40 // no index
++	if bn < 8 {
++		b1 |= 0x20
++	}
++	op := byte(0x6f)
++	if store {
++		op = 0x7f
++	}
++	out := []byte{0xc4, b1, 0x7e, op, byte(0x80 | (y&7)<<3 | bn&7)}
++	if bn&7 == 4 {
++		out = append(out, 0x24)
++	}
++	d := make([]byte, 4)
++	binary.LittleEndian.PutUint32(d, uint32(disp))
++	out = append(out, d...)
++	return fmt.Sprintf("%x", out)
++}
++
++var scanSpecial32 = []uint32{0x7fc00000, 0xffc00001, 0x7f800001, 0x7f800000, 0xff800000, 0x00000000,
++	0x80000000, 0x00000001, 0x80000010, 0x3f800000, 0xbf800000, 0x7f7fffff, 0x3f000000, 0x4f000000,
++	0xcf000000, 0x4f32d05e, 0x3fc00000, 0xbfc00000, 0x00800000, 0x40490fdb}
++var scanSpecial64 = []uint64{0x7ff8000000000000, 0xfff8000000000001, 0x7ff0000000000001, 0x7ff0000000000000,
++	0xfff0000000000000, 0, 0x8000000000000000, 1, 0x3ff0000000000000, 0xbff0000000000000,
++	0x7fefffffffffffff, 0x41e0000000000000, 0xc1e0000000000000, 0x43e0000000000000, 0x3ff8000000000000,
++	0xbff8000000000000}
++
++// scanData fills n bytes for data set ds (0 ordinary floats, 1 special values, 2 random bits).
++func scanData(n int, ds int, seed uint64) []byte {
++	b := make([]byte, n)
++	r := seed*0x9e3779b97f4a7c15 + uint64(ds)*0x1234567 + 1
++	next := func() uint64 { r ^= r << 13; r ^= r >> 7; r ^= r << 17; return r }
++	for i := 0; i < n; i += 8 {
++		var v uint64
++		switch ds {
++		case 0:
++			// two floats or one double, alternating by 16-byte lane
++			if (i/16)%2 == 0 {
++				f1 := float32(int64(next()%2000000)-1000000) / 1000
++				f2 := float32(int64(next()%2000)-1000) / 7
++				v = uint64(math.Float32bits(f1)) | uint64(math.Float32bits(f2))<<32
++			} else {
++				v = math.Float64bits(float64(int64(next()%2000000)-1000000) / 997)
++			}
++		case 1:
++			if (i/16)%2 == 0 {
++				v = uint64(scanSpecial32[next()%uint64(len(scanSpecial32))]) |
++					uint64(scanSpecial32[next()%uint64(len(scanSpecial32))])<<32
++			} else {
++				v = scanSpecial64[next()%uint64(len(scanSpecial64))]
++			}
++		default:
++			v = next()
++		}
++		binary.LittleEndian.PutUint64(b[i:], v)
++	}
++	return b
++}
++
++func scanCase(addr uint64, inst x86asm.Inst, b []byte, ds int) (execCase, bool) {
++	used := map[x86asm.Reg]bool{}
++	var mem *x86asm.Mem
++	for _, arg := range inst.Args {
++		if arg == nil {
++			break
++		}
++		switch a := arg.(type) {
++		case x86asm.Reg:
++			used[scanGpr64(a)] = true
++		case x86asm.Mem:
++			m := a
++			mem = &m
++			used[m.Base] = true
++			if m.Index != 0 {
++				used[m.Index] = true
++			}
++		}
++	}
++	regs := map[x86asm.Reg]uint64{}
++	rd := scanData(16*8, ds, addr^0x55)
++	for k, r := range execRegs {
++		if r == x86asm.RSP {
++			continue
++		}
++		regs[r] = binary.LittleEndian.Uint64(rd[8*k:])
++	}
++	if mem != nil {
++		target := int64(execMemBase + scanMemAt)
++		idx := int64(0)
++		if mem.Index != 0 {
++			regs[mem.Index] = 1
++			idx = int64(mem.Scale)
++		}
++		base := target - mem.Disp - idx
++		if base < 0 {
++			return execCase{}, false
++		}
++		regs[mem.Base] = uint64(base)
++	}
++	var ptr x86asm.Reg
++	for _, r := range []x86asm.Reg{x86asm.R15, x86asm.R14, x86asm.R13, x86asm.R12, x86asm.R11, x86asm.R10,
++		x86asm.R9, x86asm.R8, x86asm.RSI, x86asm.RDI, x86asm.RBX, x86asm.RDX, x86asm.RCX, x86asm.RAX} {
++		if !used[r] {
++			ptr = r
++			break
++		}
++	}
++	if ptr == 0 {
++		return execCase{}, false
++	}
++	regs[ptr] = execMemBase + scanInit
++	var code []string
++	for y := 0; y < 16; y++ {
++		code = append(code, vmovdquYmm(y, ptr, int32(32*y), false))
++	}
++	code = append(code, fmt.Sprintf("%x", b))
++	for y := 0; y < 16; y++ {
++		code = append(code, vmovdquYmm(y, ptr, int32(scanOut-scanInit+32*y), true))
++	}
++	return execCase{
++		name: fmt.Sprintf("%#x %v ds%d", addr, inst, ds),
++		code: code,
++		regs: regs,
++		mem:  map[int][]byte{0: scanData(scanOut, ds, addr)},
++		ymm:  true,
++	}, true
++}
++
++// scanGpr64 maps a GPR of any size to its 64-bit register (others unchanged).
++func scanGpr64(r x86asm.Reg) x86asm.Reg {
++	switch {
++	case r >= x86asm.EAX && r <= x86asm.R15L:
++		return x86asm.RAX + (r - x86asm.EAX)
++	case r >= x86asm.AX && r <= x86asm.R15W:
++		return x86asm.RAX + (r - x86asm.AX)
++	case r >= x86asm.AL && r <= x86asm.R15B:
++		if r >= x86asm.SPB && r <= x86asm.DIB {
++			return x86asm.RAX + 4 + (r - x86asm.SPB)
++		}
++		if r >= x86asm.AH && r <= x86asm.BH {
++			return x86asm.RAX + (r - x86asm.AH)
++		}
++		return x86asm.RAX + (r - x86asm.AL)
++	}
++	return r
++}
++
++// TestExecVcmpAllPredicates checks VCMPPS/PD/SS/SD (128 and 256 bit) for all 32 predicates on
++// the scan data sets (ordinary, special values with NaNs, random bits).
++func TestExecVcmpAllPredicates(t *testing.T) {
++	var cases []execCase
++	for _, v := range []struct {
++		name string
++		b2   byte
++	}{{"vcmpps x", 0xe8}, {"vcmpps y", 0xec}, {"vcmppd x", 0xe9}, {"vcmppd y", 0xed},
++		{"vcmpss", 0xea}, {"vcmpsd", 0xeb}} {
++		for imm := 0; imm < 32; imm++ {
++			b := []byte{0xc5, v.b2, 0xc2, 0xcb, byte(imm)} // vcmpXX xmm1/ymm1, xmm2, xmm3, imm
++			inst, err := disasm.Decode(b)
++			if err != nil {
++				t.Fatalf("%s imm %d: %v", v.name, imm, err)
++			}
++			for ds := 0; ds < 3; ds++ {
++				c, ok := scanCase(uint64(0x1000+imm), inst, b, ds)
++				if !ok {
++					t.Fatalf("%s imm %d: no case", v.name, imm)
++				}
++				c.name = fmt.Sprintf("%s imm %#x ds%d (%v)", v.name, imm, ds, inst)
++				cases = append(cases, c)
++			}
++		}
++	}
++	runExecCases(t, cases)
++}
+diff --git a/pkg/lifter/arm64_exec_test.go b/pkg/lifter/arm64_exec_test.go
+index 68e0013..0728b4c 100644
+--- a/pkg/lifter/arm64_exec_test.go
++++ b/pkg/lifter/arm64_exec_test.go
+@@ -65,6 +65,9 @@ type execCase struct {
+ 	noFlags  bool
+ 	// prep, when set, adjusts the lifted instruction (liveness bits the disasm pass would set).
+ 	prep func(i int, in *disasm.Instruction)
++	// ymm marks the case's function as using YMM registers (the lifter then keeps the upper halves
++	// in v16-v31 safe from scratch use).
++	ymm bool
+ }
+ 
+ // execState mirrors struct st in the drivers.
+@@ -101,7 +104,7 @@ func execSkip(t *testing.T) {
+ func liftSeq(t *testing.T, l *Arm64Lifter, c execCase, pc uint64) ([]string, *disasm.Function) {
+ 	t.Helper()
+ 	fn := &disasm.Function{EntryAddr: pc, EndAddr: pc + 0x100,
+-		Blocks: map[uint64]*disasm.BasicBlock{pc: {StartAddr: pc}}, BlockOrder: []uint64{pc}}
++		Blocks: map[uint64]*disasm.BasicBlock{pc: {StartAddr: pc}}, BlockOrder: []uint64{pc}, UsesYmm: c.ymm}
+ 	var out []string
+ 	for i, h := range c.code {
+ 		b, err := hex.DecodeString(h)
+diff --git a/pkg/lifter/arm64_lifter.go b/pkg/lifter/arm64_lifter.go
+index 6095d53..aafd685 100644
+--- a/pkg/lifter/arm64_lifter.go
++++ b/pkg/lifter/arm64_lifter.go
+@@ -2,6 +2,7 @@ package lifter
+ 
+ import (
+ 	"fmt"
++	"sort"
+ 	"strconv"
+ 	"strings"
+ 
+@@ -857,7 +858,7 @@ func (l *Arm64Lifter) LiftInstructionToBuf(inst disasm.Instruction, nextPC uint6
+ 	if err == nil {
+ 		lines = fixUpperHalves(inst.Inst, lines, start, fn != nil && fn.UsesYmm)
+ 		if !l.noTSO {
+-			lines = l.applyTSO(inst, lines, start)
++			lines = l.applyTSO(inst, fn, lines, start)
+ 		}
+ 	}
+ 	return lines, err
+@@ -1316,9 +1317,38 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
+ 			}
+ 			var targets []uint64
+ 			if jt, ok := fn.JumpTables[inst.Address]; ok && len(jt) > 0 {
+-				for _, t := range jt {
+-					if fn.Blocks != nil && fn.Blocks[t] != nil {
+-						targets = append(targets, t)
++				// This jump's own table first, then the targets of the function's other tables:
++				// a table base register set on two paths (NHL 24 fn 0x64b1850: R11 = table A or B
++				// at the JMP at 0x64b1b4e) is resolved to one table only, and a target of the
++				// other one would otherwise end in "Unresolved indirect jump".
++				seen := make(map[uint64]bool)
++				add := func(list []uint64) {
++					for _, t := range list {
++						if !seen[t] && fn.Blocks != nil && fn.Blocks[t] != nil {
++							seen[t] = true
++							targets = append(targets, t)
++						}
++					}
++				}
++				add(jt)
++				// Only for functions whose tables have few targets in all: in a large function
++				// the compare chains (one per jump) would grow past the CBZ range.
++				if len(fn.JumpTables) > 1 && len(fn.JumpTables) <= 8 {
++					others := make([]uint64, 0, len(fn.JumpTables))
++					union := make(map[uint64]bool)
++					for a, list := range fn.JumpTables {
++						if a != inst.Address {
++							others = append(others, a)
++						}
++						for _, t := range list {
++							union[t] = true
++						}
++					}
++					if len(union) <= 64 {
++						sort.Slice(others, func(i, j int) bool { return others[i] < others[j] })
++						for _, a := range others {
++							add(fn.JumpTables[a])
++						}
+ 					}
+ 				}
+ 			} else if len(fn.Blocks) > 1 && len(fn.Blocks) <= 512 {
+@@ -1576,6 +1606,9 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
+ 	case x86asm.PSHUFLW, x86asm.VPSHUFLW, x86asm.PSHUFHW, x86asm.VPSHUFHW:
+ 		return l.liftPshufw(inst, nextPC, lines)
+ 
++	case x86asm.PSHUFW:
++		return l.liftMmxPshufw(inst, nextPC, lines)
++
+ 	case x86asm.PALIGNR, x86asm.VPALIGNR:
+ 		return l.liftPalignr(inst, nextPC, lines)
+ 
+@@ -1609,8 +1642,8 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
+ 		x86asm.PMAXUW, x86asm.PMINUW, x86asm.PMAXSW, x86asm.PMINSW,
+ 		x86asm.PMAXUD, x86asm.PMINUD, x86asm.PMAXSD, x86asm.PMINSD,
+ 		x86asm.PMULLD, x86asm.PMULLW,
+-		x86asm.PADDSB, x86asm.PADDSW, x86asm.PADDUSB,
+-		x86asm.PSUBSB, x86asm.PSUBUSB,
++		x86asm.PADDSB, x86asm.PADDSW, x86asm.PADDUSB, x86asm.PADDUSW,
++		x86asm.PSUBSB, x86asm.PSUBSW, x86asm.PSUBUSB, x86asm.PSUBUSW,
+ 		x86asm.PCMPGTB, x86asm.PCMPGTW, x86asm.PCMPGTQ:
+ 		return l.liftVectorBinary(inst, nextPC, lines)
+ 
+@@ -1689,6 +1722,9 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
+ 		return l.liftPextr(inst, 1, nextPC, lines)
+ 
+ 	case x86asm.PEXTRW, x86asm.VPEXTRW:
++		if out, ok := l.liftMmxPextrw(inst, lines); ok {
++			return out, nil
++		}
+ 		return l.liftPextr(inst, 2, nextPC, lines)
+ 
+ 	case x86asm.PEXTRD, x86asm.VPEXTRD:
+@@ -1827,8 +1863,14 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
+ 		return l.liftAvxIntAlu(inst, nextPC, "uqsub", lines)
+ 
+ 	case x86asm.PANDN, x86asm.VPANDN:
++		if out, ok, err := l.liftMmxLogic(inst, "bic", nextPC, lines); ok || err != nil {
++			return out, err
++		}
+ 		return l.liftAvxPandn(inst, nextPC, lines)
+ 
++	case x86asm.MOVDQ2Q, x86asm.MOVQ2DQ:
++		return l.liftMmxXmmMove(inst, lines)
++
+ 	case x86asm.PUNPCKLDQ, x86asm.VPUNPCKLDQ,
+ 		x86asm.PUNPCKHDQ, x86asm.VPUNPCKHDQ,
+ 		x86asm.UNPCKLPS, x86asm.VUNPCKLPS,
+@@ -1943,9 +1985,18 @@ func (l *Arm64Lifter) liftInstructionInternal(inst disasm.Instruction, nextPC ui
+ 		return l.liftPabs(inst, nextPC, lines)
+ 
+ 	case x86asm.PSADBW, x86asm.VPSADBW:
++		if out, ok := l.liftMmxSadMadd(inst, nextPC, lines); ok {
++			return out, nil
++		}
+ 		return l.liftPsadbw(inst, nextPC, lines)
+ 
++	case x86asm.MPSADBW:
++		return l.liftMpsadbw(inst, nextPC, lines)
++
+ 	case x86asm.PMADDWD, x86asm.VPMADDWD:
++		if out, ok := l.liftMmxSadMadd(inst, nextPC, lines); ok {
++			return out, nil
++		}
+ 		return l.liftPmaddwd(inst, nextPC, lines)
+ 
+ 	case x86asm.FLD, x86asm.FILD, x86asm.FLDZ, x86asm.FLD1,
+diff --git a/pkg/lifter/arm64_lifter_ext.go b/pkg/lifter/arm64_lifter_ext.go
+index 67c94e7..c3ab1fc 100644
+--- a/pkg/lifter/arm64_lifter_ext.go
++++ b/pkg/lifter/arm64_lifter_ext.go
+@@ -816,15 +816,12 @@ func (l *Arm64Lifter) liftVphsubd(inst disasm.Instruction, nextPC uint64, lines
+ 		lines = append(lines, "    ldr q30, [x28, x16]")
+ 	}
+ 
++	// dst = (s1[0]-s1[1], s1[2]-s1[3], s2[0]-s2[1], s2[2]-s2[3]): uzp1 gathers the even
++	// elements of s1:s2, uzp2 the odd ones.
+ 	lines = append(lines,
+-		fmt.Sprintf("    trn1 v20.4s, %s.4s, %s.4s", s1LowV, s1LowV),
+-		fmt.Sprintf("    trn2 v21.4s, %s.4s, %s.4s", s1LowV, s1LowV),
+-		"    sub  v22.4s, v20.4s, v21.4s",
+-		fmt.Sprintf("    trn1 v20.4s, %s.4s, %s.4s", s2Low, s2Low),
+-		fmt.Sprintf("    trn2 v21.4s, %s.4s, %s.4s", s2Low, s2Low),
+-		"    sub  v23.4s, v20.4s, v21.4s",
+-		fmt.Sprintf("    mov  %s.d[0], v22.d[0]", dLowV),
+-		fmt.Sprintf("    mov  %s.d[1], v23.d[0]", dLowV),
++		fmt.Sprintf("    uzp1 v20.4s, %s.4s, %s.4s", s1LowV, s2Low),
++		fmt.Sprintf("    uzp2 v21.4s, %s.4s, %s.4s", s1LowV, s2Low),
++		fmt.Sprintf("    sub  %s.4s, v20.4s, v21.4s", dLowV),
+ 	)
+ 	if isAvx {
+ 		lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
+diff --git a/pkg/lifter/arm64_lifter_mmx.go b/pkg/lifter/arm64_lifter_mmx.go
+index cb8c6c3..d61fba4 100644
+--- a/pkg/lifter/arm64_lifter_mmx.go
++++ b/pkg/lifter/arm64_lifter_mmx.go
+@@ -534,3 +534,110 @@ func (l *Arm64Lifter) liftMmxPack(inst disasm.Instruction, nextPC uint64, lines
+ 	lines = append(lines, fmt.Sprintf("    str d16, [x5, #%d]", mmxOffset(mmxIdx(dstReg))))
+ 	return lines, true, nil
+ }
++
++// liftMmxPshufw handles PSHUFW mm, mm/m64, imm8 (SSE integer extension on MMX registers):
++// word i of the destination is word (imm >> 2i) & 3 of the source.
++func (l *Arm64Lifter) liftMmxPshufw(inst disasm.Instruction, nextPC uint64, lines []string) ([]string, error) {
++	dstReg, okDst := inst.Inst.Args[0].(x86asm.Reg)
++	imm, okImm := inst.Inst.Args[2].(x86asm.Imm)
++	if !okDst || !isMmx(dstReg) || !okImm {
++		return append(lines, l.emitUnsupported(inst, "pshufw operands")...), nil
++	}
++	lines = append(lines, l.emitLoadCtxPtr("x5")...)
++	switch src := inst.Inst.Args[1].(type) {
++	case x86asm.Reg:
++		if !isMmx(src) {
++			return append(lines, l.emitUnsupported(inst, "pshufw source")...), nil
++		}
++		lines = append(lines, fmt.Sprintf("    ldr d17, [x5, #%d]", mmxOffset(mmxIdx(src))))
++	case x86asm.Mem:
++		lines = append(lines, computeEffAddr(src, nextPC, "x16")...)
++		lines = append(lines, "    ldr d17, [x28, x16]")
++	default:
++		return append(lines, l.emitUnsupported(inst, "pshufw source")...), nil
++	}
++	sel := uint8(imm)
++	for i := 0; i < 4; i++ {
++		lines = append(lines, fmt.Sprintf("    mov v16.h[%d], v17.h[%d]", i, (sel>>(2*i))&3))
++	}
++	lines = append(lines, fmt.Sprintf("    str d16, [x5, #%d]", mmxOffset(mmxIdx(dstReg))))
++	return lines, nil
++}
++
++// liftMmxSadMadd handles PSADBW and PMADDWD on MMX registers (ok false for the XMM/YMM forms).
++//
++//	PSADBW mm, mm/m64:  low word = sum of |a[i]-b[i]| over 8 bytes, upper 48 bits zero
++//	PMADDWD mm, mm/m64: dword i = a[2i]*b[2i] + a[2i+1]*b[2i+1] (signed words, wrapping sum)
++func (l *Arm64Lifter) liftMmxSadMadd(inst disasm.Instruction, nextPC uint64, lines []string) ([]string, bool) {
++	dstReg, okDst := inst.Inst.Args[0].(x86asm.Reg)
++	if !okDst || !isMmx(dstReg) {
++		return lines, false
++	}
++	lines = append(lines, l.emitLoadCtxPtr("x5")...)
++	lines = append(lines, fmt.Sprintf("    ldr d16, [x5, #%d]", mmxOffset(mmxIdx(dstReg))))
++	switch src := inst.Inst.Args[1].(type) {
++	case x86asm.Reg:
++		if !isMmx(src) {
++			return append(lines, l.emitUnsupported(inst, "mmx sad/madd source")...), true
++		}
++		lines = append(lines, fmt.Sprintf("    ldr d17, [x5, #%d]", mmxOffset(mmxIdx(src))))
++	case x86asm.Mem:
++		lines = append(lines, computeEffAddr(src, nextPC, "x16")...)
++		lines = append(lines, "    ldr d17, [x28, x16]")
++	default:
++		return append(lines, l.emitUnsupported(inst, "mmx sad/madd source")...), true
++	}
++	if inst.Inst.Op == x86asm.PSADBW {
++		lines = append(lines,
++			"    uabd v18.8b, v16.8b, v17.8b",
++			"    uaddlv h18, v18.8b") // writing h18 zeroes the rest of v18
++	} else {
++		lines = append(lines,
++			"    smull v18.4s, v16.4h, v17.4h",
++			"    addp v18.4s, v18.4s, v18.4s")
++	}
++	return append(lines, fmt.Sprintf("    str d18, [x5, #%d]", mmxOffset(mmxIdx(dstReg)))), true
++}
++
++// liftMmxXmmMove handles MOVDQ2Q mm, xmm (low quadword of xmm) and MOVQ2DQ xmm, mm (bits 127:64
++// of xmm cleared; the YMM upper half is kept, legacy SSE encoding).
++func (l *Arm64Lifter) liftMmxXmmMove(inst disasm.Instruction, lines []string) ([]string, error) {
++	dst, ok1 := inst.Inst.Args[0].(x86asm.Reg)
++	src, ok2 := inst.Inst.Args[1].(x86asm.Reg)
++	if !ok1 || !ok2 {
++		return append(lines, l.emitUnsupported(inst, "movdq2q/movq2dq operands")...), nil
++	}
++	lines = append(lines, l.emitLoadCtxPtr("x5")...)
++	if inst.Inst.Op == x86asm.MOVDQ2Q {
++		_, _, _, _, _, _, lowD, ok := getVectorDesc(src)
++		if !ok || !isMmx(dst) {
++			return append(lines, l.emitUnsupported(inst, "movdq2q operands")...), nil
++		}
++		return append(lines, fmt.Sprintf("    str %s, [x5, #%d]", lowD, mmxOffset(mmxIdx(dst)))), nil
++	}
++	_, _, _, _, _, _, lowD, ok := getVectorDesc(dst)
++	if !ok || !isMmx(src) {
++		return append(lines, l.emitUnsupported(inst, "movq2dq operands")...), nil
++	}
++	return append(lines, fmt.Sprintf("    ldr %s, [x5, #%d]", lowD, mmxOffset(mmxIdx(src)))), nil
++}
++
++// liftMmxPextrw handles PEXTRW r32, mm, imm8: the word imm & 3 of mm, zero-extended.
++func (l *Arm64Lifter) liftMmxPextrw(inst disasm.Instruction, lines []string) ([]string, bool) {
++	src, ok := inst.Inst.Args[1].(x86asm.Reg)
++	if !ok || !isMmx(src) {
++		return lines, false
++	}
++	dst, okD := inst.Inst.Args[0].(x86asm.Reg)
++	imm, okI := inst.Inst.Args[2].(x86asm.Imm)
++	if !okD || !okI {
++		return append(lines, l.emitUnsupported(inst, "pextrw mm operands")...), true
++	}
++	lines = append(lines, l.emitLoadCtxPtr("x5")...)
++	lines = append(lines, fmt.Sprintf("    ldrh w0, [x5, #%d]", mmxOffset(mmxIdx(src))+2*int(imm&3)))
++	wc, okW := writeRegFrom(dst, "x0", "w0")
++	if !okW {
++		return append(lines, l.emitUnsupported(inst, "pextrw mm destination")...), true
++	}
++	return append(lines, wc...), true
++}
+diff --git a/pkg/lifter/arm64_lifter_simd.go b/pkg/lifter/arm64_lifter_simd.go
+index 7c43967..50bf4c4 100644
+--- a/pkg/lifter/arm64_lifter_simd.go
++++ b/pkg/lifter/arm64_lifter_simd.go
+@@ -656,6 +656,12 @@ func (l *Arm64Lifter) liftVectorBinary(inst disasm.Instruction, nextPC uint64, l
+ 		lines = append(lines, fmt.Sprintf("    sqsub %s.16b, %s.16b, %s.16b", xmmDst.V, xmmDst.V, srcRegStr))
+ 	case x86asm.PSUBUSB:
+ 		lines = append(lines, fmt.Sprintf("    uqsub %s.16b, %s.16b, %s.16b", xmmDst.V, xmmDst.V, srcRegStr))
++	case x86asm.PADDUSW:
++		lines = append(lines, fmt.Sprintf("    uqadd %s.8h, %s.8h, %s.8h", xmmDst.V, xmmDst.V, srcRegStr))
++	case x86asm.PSUBSW:
++		lines = append(lines, fmt.Sprintf("    sqsub %s.8h, %s.8h, %s.8h", xmmDst.V, xmmDst.V, srcRegStr))
++	case x86asm.PSUBUSW:
++		lines = append(lines, fmt.Sprintf("    uqsub %s.8h, %s.8h, %s.8h", xmmDst.V, xmmDst.V, srcRegStr))
+ 
+ 	case x86asm.PCMPGTB:
+ 		lines = append(lines, fmt.Sprintf("    cmgt %s.16b, %s.16b, %s.16b", xmmDst.V, xmmDst.V, srcRegStr))
+@@ -2815,8 +2821,12 @@ func (l *Arm64Lifter) liftVpermil(inst disasm.Instruction, nextPC uint64, isDoub
+ 			lines = append(lines, fmt.Sprintf("    mov %s.16b, v18.16b", dLowV))
+ 
+ 			if isYmm {
+-				lines = append(lines, fmt.Sprintf("    mov v19.d[0], %s.d[%d]", sHigh, sel0))
+-				lines = append(lines, fmt.Sprintf("    mov v19.d[1], %s.d[%d]", sHigh, sel1))
++				// the upper lane has its own selectors: imm bits 2 and 3 (VPERMILPS reuses
++				// the low lane's selectors, VPERMILPD does not)
++				sel2 := (imm8 >> 2) & 1
++				sel3 := (imm8 >> 3) & 1
++				lines = append(lines, fmt.Sprintf("    mov v19.d[0], %s.d[%d]", sHigh, sel2))
++				lines = append(lines, fmt.Sprintf("    mov v19.d[1], %s.d[%d]", sHigh, sel3))
+ 				lines = append(lines, fmt.Sprintf("    mov %s.16b, v19.16b", dHighV))
+ 			} else {
+ 				lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", dHighV))
+@@ -3522,60 +3532,86 @@ func (l *Arm64Lifter) liftFpVectorCmp(inst disasm.Instruction, nextPC uint64, li
+ 		return lines, nil
+ 	}
+ 
+-	pred := uint8(imm) & 7
++	// VEX predicates 0-31: bit 4 only selects signalling vs quiet (same results); 0-7 are the
++	// SSE ones, 8-15 their NaN-flipped twins plus FALSE (11) and TRUE (15).
++	pred := uint8(imm) & 0xf
++	if !isAvx {
++		pred &= 7
++	}
+ 	lane := "4s"
+ 	if isDouble {
+ 		lane = "2d"
+ 	}
+ 
+ 	emitCompare := func(targetV, op1V, op2V string) {
+-		switch pred {
+-		case 0: // EQ
+-			lines = append(lines, fmt.Sprintf("    fcmeq %s.%s, %s.%s, %s.%s", targetV, lane, op1V, lane, op2V, lane))
+-		case 1: // LT: op1 < op2  ==  op2 > op1
+-			lines = append(lines, fmt.Sprintf("    fcmgt %s.%s, %s.%s, %s.%s", targetV, lane, op2V, lane, op1V, lane))
+-		case 2: // LE: op1 <= op2 ==  op2 >= op1
+-			lines = append(lines, fmt.Sprintf("    fcmge %s.%s, %s.%s, %s.%s", targetV, lane, op2V, lane, op1V, lane))
+-		case 3: // UNORD: isnan(op1) || isnan(op2)
++		// ord: v28 = !isnan(op1) && !isnan(op2) (targetV may alias op1V/op2V: computed first)
++		ord := func() {
+ 			lines = append(lines,
+ 				fmt.Sprintf("    fcmeq v28.%s, %s.%s, %s.%s", lane, op1V, lane, op1V, lane),
+ 				fmt.Sprintf("    fcmeq v29.%s, %s.%s, %s.%s", lane, op2V, lane, op2V, lane),
+ 				"    and v28.16b, v28.16b, v29.16b",
+-				fmt.Sprintf("    mvn %s.16b, v28.16b", targetV),
+-			)
+-		case 4: // NEQ
+-			lines = append(lines,
+-				fmt.Sprintf("    fcmeq %s.%s, %s.%s, %s.%s", targetV, lane, op1V, lane, op2V, lane),
+-				fmt.Sprintf("    mvn %s.16b, %s.16b", targetV, targetV),
+-			)
+-		case 5: // NLT: !(op1 < op2) == !(op2 > op1)
+-			lines = append(lines,
+-				fmt.Sprintf("    fcmgt %s.%s, %s.%s, %s.%s", targetV, lane, op2V, lane, op1V, lane),
+-				fmt.Sprintf("    mvn %s.16b, %s.16b", targetV, targetV),
+-			)
+-		case 6: // NLE: !(op1 <= op2) == !(op2 >= op1)
+-			lines = append(lines,
+-				fmt.Sprintf("    fcmge %s.%s, %s.%s, %s.%s", targetV, lane, op2V, lane, op1V, lane),
+-				fmt.Sprintf("    mvn %s.16b, %s.16b", targetV, targetV),
+-			)
+-		case 7: // ORD: !isnan(op1) && !isnan(op2)
+-			lines = append(lines,
+-				fmt.Sprintf("    fcmeq v28.%s, %s.%s, %s.%s", lane, op1V, lane, op1V, lane),
+-				fmt.Sprintf("    fcmeq v29.%s, %s.%s, %s.%s", lane, op2V, lane, op2V, lane),
+-				fmt.Sprintf("    and %s.16b, v28.16b, v29.16b", targetV),
+ 			)
+ 		}
++		cmp := func(insn, a, b string) {
++			lines = append(lines, fmt.Sprintf("    %s %s.%s, %s.%s, %s.%s", insn, targetV, lane, a, lane, b, lane))
++		}
++		not := func() { lines = append(lines, fmt.Sprintf("    mvn %s.16b, %s.16b", targetV, targetV)) }
++		switch pred {
++		case 0: // EQ_OQ
++			cmp("fcmeq", op1V, op2V)
++		case 1: // LT_OS: op2 > op1
++			cmp("fcmgt", op2V, op1V)
++		case 2: // LE_OS: op2 >= op1
++			cmp("fcmge", op2V, op1V)
++		case 3: // UNORD
++			ord()
++			lines = append(lines, fmt.Sprintf("    mvn %s.16b, v28.16b", targetV))
++		case 4: // NEQ_UQ
++			cmp("fcmeq", op1V, op2V)
++			not()
++		case 5: // NLT_US: !(op2 > op1)
++			cmp("fcmgt", op2V, op1V)
++			not()
++		case 6: // NLE_US: !(op2 >= op1)
++			cmp("fcmge", op2V, op1V)
++			not()
++		case 7: // ORD
++			ord()
++			lines = append(lines, fmt.Sprintf("    mov %s.16b, v28.16b", targetV))
++		case 8: // EQ_UQ: equal or unordered
++			ord()
++			cmp("fcmeq", op1V, op2V)
++			lines = append(lines, fmt.Sprintf("    orn %s.16b, %s.16b, v28.16b", targetV, targetV))
++		case 9: // NGE_UQ: !(op1 >= op2)
++			cmp("fcmge", op1V, op2V)
++			not()
++		case 10: // NGT_UQ: !(op1 > op2)
++			cmp("fcmgt", op1V, op2V)
++			not()
++		case 11: // FALSE_OQ
++			lines = append(lines, fmt.Sprintf("    movi %s.16b, #0", targetV))
++		case 12: // NEQ_OQ: ordered and not equal
++			ord()
++			cmp("fcmeq", op1V, op2V)
++			lines = append(lines, fmt.Sprintf("    bic %s.16b, v28.16b, %s.16b", targetV, targetV))
++		case 13: // GE_OQ
++			cmp("fcmge", op1V, op2V)
++		case 14: // GT_OQ
++			cmp("fcmgt", op1V, op2V)
++		case 15: // TRUE_UQ
++			lines = append(lines, fmt.Sprintf("    movi %s.2d, #0xffffffffffffffff", targetV))
++		}
+ 	}
+ 
+ 	if isScalar {
+-		emitCompare("v28", s1LowV, s2LowV)
++		emitCompare("v27", s1LowV, s2LowV)
+ 		if isDouble {
+-			lines = append(lines, fmt.Sprintf("    mov %s.d[0], v28.d[0]", dLowV))
++			lines = append(lines, fmt.Sprintf("    mov %s.d[0], v27.d[0]", dLowV))
+ 			if isAvx {
+ 				lines = append(lines, fmt.Sprintf("    mov %s.d[1], %s.d[1]", dLowV, s1LowV))
+ 			}
+ 		} else {
+-			lines = append(lines, fmt.Sprintf("    mov %s.s[0], v28.s[0]", dLowV))
++			lines = append(lines, fmt.Sprintf("    mov %s.s[0], v27.s[0]", dLowV))
+ 			if isAvx {
+ 				lines = append(lines,
+ 					fmt.Sprintf("    mov %s.s[1], %s.s[1]", dLowV, s1LowV),
+@@ -4129,3 +4165,44 @@ func sse4aField(length, index x86asm.Imm) (idx, w int) {
+ 	}
+ 	return idx, w
+ }
++
++// liftMpsadbw handles MPSADBW xmm1, xmm2/m128, imm8 (SSE4.1). imm[2] picks the destination block
++// (bytes 0..10 or 4..14 of xmm1), imm[1:0] the 4-byte source block k of xmm2. Word i of the result
++// is sum_{j<4} |blk1[i+j] - src[4k+j]|. The YMM upper half is kept (legacy SSE encoding).
++func (l *Arm64Lifter) liftMpsadbw(inst disasm.Instruction, nextPC uint64, lines []string) ([]string, error) {
++	dstReg, okDst := inst.Inst.Args[0].(x86asm.Reg)
++	imm, okImm := inst.Inst.Args[2].(x86asm.Imm)
++	_, _, _, dLowV, _, _, _, okD := getVectorDesc(dstReg)
++	if !okDst || !okImm || !okD {
++		return append(lines, l.emitUnsupported(inst, "unsupported mpsadbw operands")...), nil
++	}
++	srcV := "v30"
++	switch s := inst.Inst.Args[1].(type) {
++	case x86asm.Reg:
++		_, _, _, sL, _, _, _, okS := getVectorDesc(s)
++		if !okS {
++			return append(lines, l.emitUnsupported(inst, "unsupported mpsadbw src")...), nil
++		}
++		srcV = sL
++	case x86asm.Mem:
++		lines = append(lines, computeEffAddr(s, nextPC, "x16")...)
++		lines = append(lines, "    ldr q30, [x28, x16]")
++	default:
++		return append(lines, l.emitUnsupported(inst, "unsupported mpsadbw src")...), nil
++	}
++	off := 0
++	if imm&4 != 0 {
++		off = 4
++	}
++	k := int(imm & 3)
++	lines = append(lines,
++		"    movi v24.16b, #0",
++		fmt.Sprintf("    ext v20.16b, %s.16b, %s.16b, #%d", dLowV, dLowV, off))
++	for j := 0; j < 4; j++ {
++		lines = append(lines,
++			fmt.Sprintf("    ext v22.16b, v20.16b, v20.16b, #%d", j),
++			fmt.Sprintf("    dup v23.8b, %s.b[%d]", srcV, 4*k+j),
++			"    uabal v24.8h, v22.8b, v23.8b")
++	}
++	return append(lines, fmt.Sprintf("    mov %s.16b, v24.16b", dLowV)), nil
++}
+diff --git a/pkg/lifter/arm64_lifter_tso.go b/pkg/lifter/arm64_lifter_tso.go
+index 1781df1..bfbfc4f 100644
+--- a/pkg/lifter/arm64_lifter_tso.go
++++ b/pkg/lifter/arm64_lifter_tso.go
+@@ -219,7 +219,7 @@ func markScratchUse(code string, used *[8]bool) {
+ // (its implicit RSI/RDI accesses are block copies, which x86 fast-string operations do not order
+ // either). The SSE forms of MOVSD/CMPSD share the opcode names; their accesses are vector
+ // accesses, which stay plain anyway.
+-func tsoApplies(inst x86asm.Inst) bool {
++func tsoApplies(inst x86asm.Inst, rbpData bool) bool {
+ 	if isStringOp(inst.Op) || strings.HasPrefix(inst.Op.String(), "F") {
+ 		return false // string instructions; x87
+ 	}
+@@ -233,8 +233,12 @@ func tsoApplies(inst x86asm.Inst) bool {
+ 		}
+ 		if m, ok := a.(x86asm.Mem); ok {
+ 			switch m.Base {
+-			case x86asm.RSP, x86asm.ESP, x86asm.RBP, x86asm.EBP:
++			case x86asm.RSP, x86asm.ESP:
+ 				return false
++			case x86asm.RBP, x86asm.EBP:
++				if !rbpData {
++					return false // RBP is the frame pointer: a frame access
++				}
+ 			}
+ 			ordered = true
+ 		}
+@@ -254,8 +258,8 @@ func isStringOp(op x86asm.Op) bool {
+ 
+ // applyTSO rewrites the scalar guest memory accesses of lines[start:] (the lowering of inst)
+ // into acquire loads and release stores.
+-func (l *Arm64Lifter) applyTSO(inst disasm.Instruction, lines []string, start int) []string {
+-	if !tsoApplies(inst.Inst) {
++func (l *Arm64Lifter) applyTSO(inst disasm.Instruction, fn *disasm.Function, lines []string, start int) []string {
++	if !tsoApplies(inst.Inst, fn != nil && fn.RbpData) {
+ 		return lines
+ 	}
+ 	body := lines[start:]
+diff --git a/pkg/lifter/arm64_pshufw_test.go b/pkg/lifter/arm64_pshufw_test.go
+new file mode 100644
+index 0000000..609353c
+--- /dev/null
++++ b/pkg/lifter/arm64_pshufw_test.go
+@@ -0,0 +1,20 @@
++package lifter
++
++import (
++	"strings"
++	"testing"
++)
++
++// PSHUFW mm1, mm1, 0x1b (0f 70 c9 1b): reverse the four words of mm1 (NHL 19 fn 0x7b507 used it).
++func TestMmxPshufw(t *testing.T) {
++	out := liftOne(t, NewArm64Lifter(nil), []byte{0x0f, 0x70, 0xc9, 0x1b})
++	if strings.Contains(out, "brk") || strings.Contains(out, "nsupported") {
++		t.Fatalf("PSHUFW not lowered:\n%s", out)
++	}
++	for _, want := range []string{"ldr d17, [x5, #760]", "mov v16.h[0], v17.h[3]", "mov v16.h[1], v17.h[2]",
++		"mov v16.h[2], v17.h[1]", "mov v16.h[3], v17.h[0]", "str d16, [x5, #760]"} {
++		if !strings.Contains(out, want) {
++			t.Fatalf("missing %q in:\n%s", want, out)
++		}
++	}
++}
+diff --git a/pkg/runtime/core/ps4_language.c b/pkg/runtime/core/ps4_language.c
+index 7b0a2cf..f48bb70 100644
+--- a/pkg/runtime/core/ps4_language.c
++++ b/pkg/runtime/core/ps4_language.c
+@@ -116,6 +116,13 @@ uint32_t ps4_language_trp(const char *path) {
+         const uint32_t count = be32(hdr + 0x10);
+         for (uint32_t i = 0; i < count && fread(e, sizeof(e), 1, f) == 1; i++) {
+             const char *name = (const char *)e;
++            // TROP.ESFM / TROP.SFM is the default-language file. On PS4 that is English (US); the
++            // numbered TROP_NN files are the other languages. NHL 24's trophy file has TROP.ESFM plus
++            // TROP_02/04/12/13/23 only, so without this English was missing and French got picked.
++            if (strcmp(name, "TROP.ESFM") == 0 || strcmp(name, "TROP.SFM") == 0) {
++                set |= 1u << PS4_LANG_ENGLISH_US;
++                continue;
++            }
+             if (strncmp(name, "TROP_", 5) != 0) continue;
+             const char *ext = name + 7;
+             if (strncmp(ext, ".ESFM", 6) != 0 && strncmp(ext, ".SFM", 5) != 0) continue;
+diff --git a/pkg/runtime/core/recomp_runtime.c b/pkg/runtime/core/recomp_runtime.c
+index a1248c3..0179adf 100644
+--- a/pkg/runtime/core/recomp_runtime.c
++++ b/pkg/runtime/core/recomp_runtime.c
+@@ -689,6 +689,20 @@ GuestContext *recomp_init_runtime_file(const char *image_filename,
+   // the C build"; the eboot's first segment also starts at guest address 0 in some games.
+   // GPU windows never cover this range (ps4_gnm_guest_window.h), so Metal works either way.
+   const char *null_guard = getenv("PS4_NULL_GUARD");
++  // NHL24 FIX 21: guest [0, 0x10000) reads as zeros (default; PS4_NULL_ZERO=0 keeps the image there).
++  // The image maps its first segment at guest 0, so a near-NULL read (e.g. NHL24 0x18edc9b
++  // [NULL+8*i+0x50]) returned code bytes, which the game then used as a pointer; with zeros its
++  // own NULL checks take the "not found" path. NHL24 never reads [0, 0x10000) as data (all of it is
++  // code, and no RIP-relative or absolute operand of the eboot points there); its code runs lifted.
++  const char *null_zero = getenv("PS4_NULL_ZERO");
++  if (!(null_guard && null_guard[0] == '1') && !(null_zero && null_zero[0] == '0') && image_sz > 0) {
++    if (mmap(ctx->mem_base, 0x10000, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) !=
++        MAP_FAILED) {
++      fprintf(stderr, "[ps4-recomp] guest [0, 0x10000) reads as zeros (PS4_NULL_ZERO=0 to keep the image there)\n");
++    } else {
++      fprintf(stderr, "[ps4-recomp] PS4_NULL_ZERO: mmap failed: %s\n", strerror(errno));
++    }
++  }
+   if (null_guard && null_guard[0] == '1') {
+     if (mprotect(ctx->mem_base, 0x10000, PROT_NONE) == 0) {
+       fprintf(stderr, "[ps4-recomp] PS4_NULL_GUARD: guest [0, 0x10000) is PROT_NONE\n");
+diff --git a/pkg/runtime/kernel/equeue/ps4_equeue.c b/pkg/runtime/kernel/equeue/ps4_equeue.c
+index c31639a..ecf3fc8 100644
+--- a/pkg/runtime/kernel/equeue/ps4_equeue.c
++++ b/pkg/runtime/kernel/equeue/ps4_equeue.c
+@@ -45,6 +45,8 @@ typedef struct EqEvent {
+     bool spin;          // a high-resolution timer below HRTIMER_SPIN_NS
+     uint64_t interval;  // timers: the period (ns)
+     uint64_t next;      // timers: the next expiry (ps4_mono_ns), UINT64_MAX when none
++    uint64_t last_trig; // PS4_EQ_TRACE: when it was last triggered (ps4_mono_ns), 0 never
++    uint64_t n_trig;    // PS4_EQ_TRACE: how often
+ } EqEvent;
+ 
+ typedef struct Equeue {
+@@ -62,6 +64,17 @@ static Equeue **g_queues;
+ static size_t g_nqueues, g_capqueues;
+ static pthread_mutex_t g_tab_mx = PTHREAD_MUTEX_INITIALIZER;
+ 
++// PS4_EQ_TRACE=1 (debug): a wait blocked over 1 s lists its queue's events and when each last
++// fired; a trigger for an event the queue does not hold is logged (a lost interrupt).
++static int eq_trace(void) {
++    static int v = -1;
++    if (v < 0) {
++        const char *e = getenv("PS4_EQ_TRACE");
++        v = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
++    return v;
++}
++
+ // ---- The queue table.
+ 
+ static Equeue *queue_get(OrbisKernelEqueue id) {
+@@ -372,6 +385,8 @@ static bool trigger_locked(Equeue *q, uint64_t ident, int16_t filter, int64_t da
+         EqEvent *e = &q->events[i];
+         if (e->ev.ident != ident || e->ev.filter != filter) continue;
+         e->triggered = true;
++        e->last_trig = ps4_mono_ns();
++        e->n_trig++;
+         if (filter == ORBIS_KERNEL_EVFILT_USER)
+             e->ev.udata = (void *)(uintptr_t)data;
+         else if (is_timer_filter(filter))
+@@ -418,6 +433,8 @@ static int wait_events(Equeue *q, OrbisKernelEvent *out, int num, const uint32_t
+         return n;
+     }
+     const uint64_t deadline = timo ? now + (uint64_t)*timo * 1000ull : UINT64_MAX;
++    const uint64_t wait_start = now;
++    uint64_t next_report = now + 1000000000ull; // PS4_EQ_TRACE
+     int n = 0;
+     for (;;) {
+         if (q->deleted) {
+@@ -427,11 +444,27 @@ static int wait_events(Equeue *q, OrbisKernelEvent *out, int num, const uint32_t
+         now = ps4_mono_ns();
+         n = get_triggered(q, out, num, now);
+         if (n > 0 || now >= deadline) break;
++        if (eq_trace() && now >= next_report) {
++            fprintf(stderr, "[eq-trace] wait on queue %d '%s' blocked %.1f s (timeout %s%u us), %zu events:\n",
++                    q->id, q->name, (double)(now - wait_start) / 1e9, timo ? "" : "none ", timo ? *timo : 0u, q->n);
++            for (size_t i = 0; i < q->n && i < 32; i++) {
++                const EqEvent *e = &q->events[i];
++                fprintf(stderr, "[eq-trace]   ident 0x%llx filter %d flags 0x%x triggered %d fired %llu times, last %s%.1f s ago\n",
++                        (unsigned long long)e->ev.ident, (int)e->ev.filter, (unsigned)e->ev.flags, (int)e->triggered,
++                        (unsigned long long)e->n_trig, e->last_trig ? "" : "never ",
++                        e->last_trig ? (double)(now - e->last_trig) / 1e9 : 0.0);
++            }
++            next_report = now + 5000000000ull; // then every 5 s while it stays blocked
++        }
+         uint64_t wake = deadline;
+         bool spin;
+         const uint64_t timer = next_timer(q, &spin);
+         if (timer < wake) wake = timer;
+         else spin = false;
++        if (eq_trace() && next_report < wake) {
++            wake = next_report;
++            spin = false;
++        }
+         if (has_pending_io(q) && now + IO_POLL_NS < wake) {
+             wake = now + IO_POLL_NS;
+             spin = false;
+@@ -481,6 +514,12 @@ bool ps4_equeue_trigger_event(OrbisKernelEqueue eq, uint64_t ident, int16_t filt
+     pthread_mutex_lock(&q->mx);
+     const bool found = trigger_locked(q, ident, filter, data);
+     pthread_mutex_unlock(&q->mx);
++    if (!found && eq_trace()) {
++        static _Atomic int logged;
++        if (atomic_fetch_add(&logged, 1) < 32)
++            fprintf(stderr, "[eq-trace] trigger of ident 0x%llx filter %d on queue %d '%s': not registered there (lost)\n",
++                    (unsigned long long)ident, (int)filter, q->id, q->name);
++    }
+     queue_put(q);
+     return found;
+ }
+diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.c b/pkg/runtime/kernel/memory/ps4_direct_mem.c
+index 6453128..1843dc6 100644
+--- a/pkg/runtime/kernel/memory/ps4_direct_mem.c
++++ b/pkg/runtime/kernel/memory/ps4_direct_mem.c
+@@ -6,6 +6,7 @@
+ #include <string.h>
+ #include <pthread.h>
+ #include <errno.h>
++#include <time.h>
+ #include <sys/mman.h>
+ #if defined(__APPLE__)
+ #include <mach/mach.h>
+@@ -25,6 +26,48 @@ typedef struct DirectMemBlock {
+ static DirectMemBlock *g_direct_blocks = NULL;
+ static pthread_mutex_t g_direct_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
++// Accounting (NHL 24 runs out of direct memory after ~6 min): calls and bytes allocated and
++// released, and every 10 s (or when an allocation fails) a summary walked from the block list:
++// in use per memory type, free total and the largest free block. Under g_direct_mutex.
++static uint64_t g_dm_alloc_calls, g_dm_alloc_bytes, g_dm_release_calls, g_dm_released_bytes,
++    g_dm_release_empty, g_dm_fail_calls;
++static uint64_t g_dm_next_report_ns;
++
++static void dm_report_locked(const char *why) {
++    uint64_t used[8] = {0}, used_total = 0, free_total = 0, free_largest = 0, blocks = 0, free_blocks = 0;
++    for (DirectMemBlock *b = g_direct_blocks; b; b = b->next) {
++        blocks++;
++        if (b->is_free) {
++            free_blocks++;
++            free_total += b->size;
++            if (b->size > free_largest) free_largest = b->size;
++        } else {
++            used_total += b->size;
++            used[(unsigned)b->memory_type & 7] += b->size;
++        }
++    }
++    fprintf(stderr,
++            "[dmem] %s: in use %llu MiB (type0 %llu, type1 %llu, type2 %llu, type3 %llu, other %llu MiB), "
++            "free %llu MiB (largest %llu KiB, %llu free blocks of %llu); allocs %llu (%llu MiB), "
++            "releases %llu (%llu MiB freed, %llu freed nothing), failed allocs %llu\n",
++            why, (unsigned long long)(used_total >> 20), (unsigned long long)(used[0] >> 20),
++            (unsigned long long)(used[1] >> 20), (unsigned long long)(used[2] >> 20),
++            (unsigned long long)(used[3] >> 20),
++            (unsigned long long)((used[4] + used[5] + used[6] + used[7]) >> 20),
++            (unsigned long long)(free_total >> 20), (unsigned long long)(free_largest >> 10),
++            (unsigned long long)free_blocks, (unsigned long long)blocks, (unsigned long long)g_dm_alloc_calls,
++            (unsigned long long)(g_dm_alloc_bytes >> 20), (unsigned long long)g_dm_release_calls,
++            (unsigned long long)(g_dm_released_bytes >> 20), (unsigned long long)g_dm_release_empty,
++            (unsigned long long)g_dm_fail_calls);
++}
++
++static void dm_maybe_report_locked(void) {
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (now < g_dm_next_report_ns) return;
++    g_dm_next_report_ns = now + 10ull * 1000000000ull;
++    dm_report_locked("every 10 s");
++}
++
+ // ---------------------------------------------------------------------------------
+ // Physical backing for direct memory. Every direct-memory page lives at
+ // g_phys_base + physAddr (a lazily committed host region); sceKernelMapDirectMemory
+@@ -334,7 +377,33 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
+     pthread_mutex_lock(&g_direct_mutex);
+     DirectMemBlock *best = NULL;
+     size_t alloc_start = 0;
+-    for (DirectMemBlock *curr = g_direct_blocks; curr; curr = curr->next) {
++    // NHL24 fix 18: small allocations (< PS4_DMEM_SMALL_TOPDOWN, default 2 MiB; 0 = off) take the
++    // highest fitting range instead of the lowest, so thousands of 32-128 KiB blocks stop filling
++    // the holes large frees leave (run diag3: 1.4 GiB free, largest block 8 MiB, 89 failed allocs).
++    // Not console placement; games see only offsets.
++    static size_t small_limit = (size_t)-1;
++    if (small_limit == (size_t)-1) {
++        const char *e = getenv("PS4_DMEM_SMALL_TOPDOWN");
++        small_limit = e ? (size_t)strtoull(e, NULL, 0) : (2u << 20);
++    }
++    if (aligned_len < small_limit) {
++        DirectMemBlock *last = g_direct_blocks;
++        while (last && last->next) last = last->next;
++        for (DirectMemBlock *curr = last; curr; curr = curr->prev) {
++            if (!curr->is_free) continue;
++            const size_t block_start = (size_t)curr->phys_offset, block_end = block_start + curr->size;
++            if (block_end <= (size_t)searchStart) break; // blocks are in address order
++            const size_t lo = block_start > (size_t)searchStart ? block_start : (size_t)searchStart;
++            const size_t hi = block_end < (size_t)searchEnd ? block_end : (size_t)searchEnd;
++            if (hi < lo + aligned_len) continue;
++            const size_t start = (hi - aligned_len) & ~(alignment - 1);
++            if (start < lo) continue;
++            best = curr;
++            alloc_start = start;
++            break;
++        }
++    }
++    for (DirectMemBlock *curr = best ? NULL : g_direct_blocks; curr; curr = curr->next) {
+         if (!curr->is_free) continue;
+         const size_t block_start = (size_t)curr->phys_offset, block_end = block_start + curr->size;
+         const size_t from = block_start > (size_t)searchStart ? block_start : (size_t)searchStart;
+@@ -351,6 +420,8 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
+     DirectMemBlock *pad_block = best && front_pad ? (DirectMemBlock *)calloc(1, sizeof(DirectMemBlock)) : NULL;
+     DirectMemBlock *tail = best && best->size - front_pad > aligned_len ? (DirectMemBlock *)calloc(1, sizeof(DirectMemBlock)) : NULL;
+     if (!best || (front_pad && !pad_block) || (best->size - front_pad > aligned_len && !tail)) {
++        if (++g_dm_fail_calls <= 4 || (g_dm_fail_calls & (g_dm_fail_calls - 1)) == 0)
++            dm_report_locked("allocation failed");
+         pthread_mutex_unlock(&g_direct_mutex);
+         free(pad_block);
+         free(tail);
+@@ -386,6 +457,9 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
+     best->is_free = 0;
+     best->memory_type = type;
+     *physAddrOut = best->phys_offset;
++    g_dm_alloc_calls++;
++    g_dm_alloc_bytes += aligned_len;
++    dm_maybe_report_locked();
+     pthread_mutex_unlock(&g_direct_mutex);
+ 
+     return 0;
+@@ -433,8 +507,17 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
+         vaddr = recomp_vm_alloc_named_aligned(ctx, aligned_len, alignment, prot, flags, "direct_mem");
+     }
+ 
++    if (vaddr == (uint64_t)-1 && *addrInOut != NULL && (flags & 0x10) && !(flags & 0x80)) {
++        // MAP_FIXED without MAP_NO_OVERWRITE replaces what is mapped there, as on the console.
++        // recomp_vm_free takes g_direct_mutex (ps4_direct_mem_on_unmap), so drop it, free the
++        // range and map again once; MAP_NO_OVERWRITE on the retry keeps it from looping.
++        pthread_mutex_unlock(&g_direct_mutex);
++        if (recomp_vm_free(ctx, (uint64_t)*addrInOut, aligned_len) != 0) return 0x8002000c;
++        return sceKernelMapDirectMemory(ctx, addrInOut, length, prot, flags | 0x80, physAddr, alignment);
++    }
++
+     if (vaddr == (uint64_t)-1) {
+-        fprintf(stderr, "[ps4-mem] ERROR: sceKernelMapDirectMemory failed to allocate VM extent! len=%zu align=%zu\n", aligned_len, alignment);
++        fprintf(stderr, "[ps4-mem] ERROR: sceKernelMapDirectMemory failed to allocate VM extent! addr=%p len=%zu align=%zu flags=0x%x phys=0x%llx\n", *addrInOut, aligned_len, alignment, flags, (unsigned long long)physAddr);
+         pthread_mutex_unlock(&g_direct_mutex);
+         return 0x8002000c; // ORBIS_KERNEL_ERROR_ENOMEM
+     }
+@@ -525,8 +608,10 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
+         pthread_mutex_unlock(&g_direct_mutex);
+         return 0x8002000c; // ENOMEM
+     }
++    uint64_t freed_now = 0;
+     for (DirectMemBlock *b = g_direct_blocks; b; b = b->next) {
+         if (b->phys_offset >= start && b->phys_offset < end && !b->is_free) {
++            freed_now += b->size;
+             // Fresh pages give the memory back to the host (madvise(MADV_DONTNEED) does not on
+             // macOS). No guest range maps them any more.
+             if (g_phys_base && (uint64_t)b->phys_offset + b->size <= g_phys_size &&
+@@ -538,6 +623,9 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
+             b->mapped_guest_vaddr = 0;
+         }
+     }
++    g_dm_release_calls++;
++    g_dm_released_bytes += freed_now;
++    if (!freed_now) g_dm_release_empty++;
+     // Coalesce neighbouring free blocks.
+     for (DirectMemBlock *b = g_direct_blocks; b && b->next;) {
+         DirectMemBlock *next = b->next;
+@@ -574,6 +662,11 @@ int sceKernelMapNamedFlexibleMemory(GuestContext *ctx, void **addrInOut, size_t
+     if (*addrInOut != NULL) {
+         uint64_t req_vaddr = (uint64_t)*addrInOut;
+         vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, prot, flags, tag);
++        if (vaddr == (uint64_t)-1 && (flags & 0x10) && !(flags & 0x80) &&
++            recomp_vm_free(ctx, req_vaddr, aligned_len) == 0) {
++            // MAP_FIXED without MAP_NO_OVERWRITE replaces what is mapped there, as on the console.
++            vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, prot, flags, tag);
++        }
+     }
+ 
+     if (vaddr == (uint64_t)-1 && !(flags & 0x10)) {
+@@ -609,6 +702,12 @@ int sceKernelReserveVirtualRange(GuestContext *ctx, void **addrInOut, size_t len
+     if (*addrInOut != NULL) {
+         uint64_t req_vaddr = (uint64_t)*addrInOut;
+         vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, PROT_NONE, flags, "reserved");
++        // MAP_FIXED (0x10) without MAP_NO_OVERWRITE (0x80) replaces whatever is mapped there, as
++        // mmap does on the console: a game may reserve a range again over its own mappings.
++        if (vaddr == (uint64_t)-1 && (flags & 0x10) && !(flags & 0x80) &&
++            recomp_vm_free(ctx, req_vaddr, aligned_len) == 0) {
++            vaddr = recomp_vm_alloc_fixed(ctx, req_vaddr, aligned_len, PROT_NONE, flags, "reserved");
++        }
+     }
+ 
+     if (vaddr == (uint64_t)-1 && !(flags & 0x10)) {
+@@ -969,10 +1068,10 @@ void shim_sceKernelAvailableDirectMemorySize(GuestContext *ctx) {
+                             cand_start = (cand_start + alignment - 1) & ~(alignment - 1);
+                         }
+                         uint64_t cand_end = b_end > searchEnd ? searchEnd : b_end;
+-                        if (cand_start < cand_end) {
++                        // the largest free range, as the console reports (it was the first one)
++                        if (cand_start < cand_end && cand_end - cand_start > best_size) {
+                             best_start = cand_start;
+                             best_size = cand_end - cand_start;
+-                            break;
+                         }
+                     }
+                 }
+@@ -1018,6 +1117,36 @@ void shim_sceKernelMapDirectMemory(GuestContext *ctx) {
+     SHIM_RETURN();
+ }
+ 
++// int sceKernelMapDirectMemory2(void **addr, size_t len, int type, int prot, int flags,
++//                               off_t directMemoryStart, size_t alignment)
++//
++// Same as sceKernelMapDirectMemory with a memory type before prot, so prot, flags and the
++// physical address move one register down and the alignment is the first stack argument.
++// The type is applied with sceKernelMtypeprotect once the range is mapped.
++void shim_sceKernelMapDirectMemory2(GuestContext *ctx) {
++    uint64_t addrInOutGuest = ctx->rdi;
++    size_t length = (size_t)ctx->rsi;
++    int type = (int)ctx->rdx;
++    int prot = (int)ctx->rcx;
++    int flags = (int)ctx->r8;
++    off_t physAddr = (off_t)ctx->r9;
++    size_t alignment = (size_t)*(uint64_t *)(ctx->mem_base + ctx->rsp + 8);
++
++    void *mappedAddr = NULL;
++    if (addrInOutGuest != 0) {
++        mappedAddr = (void *)*(uint64_t *)(ctx->mem_base + addrInOutGuest);
++    }
++    int rc = sceKernelMapDirectMemory(ctx, &mappedAddr, length, prot, flags, physAddr, alignment);
++    if (rc == 0) {
++        sceKernelMtypeprotect(ctx, (const void *)mappedAddr, length, type, prot);
++        if (addrInOutGuest != 0) {
++            *(uint64_t *)(ctx->mem_base + addrInOutGuest) = (uint64_t)mappedAddr;
++        }
++    }
++    ctx->rax = (uint64_t)(int64_t)rc;
++    SHIM_RETURN();
++}
++
+ void shim_sceKernelReleaseDirectMemory(GuestContext *ctx) {
+     off_t physAddr = (off_t)ctx->rdi;
+     size_t length = (size_t)ctx->rsi;
+@@ -1445,7 +1574,14 @@ static int batch_fixed_result(GuestContext *ctx, int result, uint64_t requested,
+ }
+ 
+ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut) {
+-    const int kFlagsMapFixed = 0x10;
++    return sceKernelBatchMap2(ctx, entries, numEntries, numEntriesOut, 0x10 /* MAP_FIXED */);
++}
++
++// int sceKernelBatchMap2(SceKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut, int flags)
++//
++// sceKernelBatchMap with the map flags given by the caller (as in shadPS4) instead of MAP_FIXED.
++int sceKernelBatchMap2(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut,
++                       int flags) {
+     int result = 0;
+     int processed = 0;
+     for (int i = 0; i < numEntries; i++) {
+@@ -1458,7 +1594,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int
+         void *mapped = (void *)e->start;
+         switch (e->operation) {
+         case ORBIS_KERNEL_BATCH_MAP_DIRECT:
+-            result = sceKernelMapDirectMemory(ctx, &mapped, (size_t)e->length, prot, kFlagsMapFixed,
++            result = sceKernelMapDirectMemory(ctx, &mapped, (size_t)e->length, prot, flags,
+                                               (off_t)e->offset, 0);
+             result = batch_fixed_result(ctx, result, e->start, mapped, e->length);
+             if (result == 0) e->start = (uint64_t)mapped;
+@@ -1470,7 +1606,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int
+             result = sceKernelMprotect(ctx, (const void *)e->start, (size_t)e->length, prot);
+             break;
+         case ORBIS_KERNEL_BATCH_MAP_FLEXIBLE:
+-            result = sceKernelMapNamedFlexibleMemory(ctx, &mapped, (size_t)e->length, prot, kFlagsMapFixed, "anon");
++            result = sceKernelMapNamedFlexibleMemory(ctx, &mapped, (size_t)e->length, prot, flags, "anon");
+             result = batch_fixed_result(ctx, result, e->start, mapped, e->length);
+             if (result == 0) e->start = (uint64_t)mapped;
+             break;
+@@ -1493,3 +1629,12 @@ void shim_sceKernelBatchMap(GuestContext *ctx) {
+     ctx->rax = (uint64_t)(int64_t)rc;
+     SHIM_RETURN();
+ }
++
++void shim_sceKernelBatchMap2(GuestContext *ctx) {
++    OrbisKernelBatchMapEntry *entries =
++        ctx->rdi ? (OrbisKernelBatchMapEntry *)(ctx->mem_base + ctx->rdi) : NULL;
++    int *out = ctx->rdx ? (int *)(ctx->mem_base + ctx->rdx) : NULL;
++    int rc = sceKernelBatchMap2(ctx, entries, (int)ctx->rsi, out, (int)ctx->rcx);
++    ctx->rax = (uint64_t)(int64_t)rc;
++    SHIM_RETURN();
++}
+diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.h b/pkg/runtime/kernel/memory/ps4_direct_mem.h
+index 718f319..de12cac 100644
+--- a/pkg/runtime/kernel/memory/ps4_direct_mem.h
++++ b/pkg/runtime/kernel/memory/ps4_direct_mem.h
+@@ -106,6 +106,8 @@ int sceKernelMtypeprotect(GuestContext *ctx, const void *addr, size_t size, int
+ int sceKernelConfiguredFlexibleMemorySize(GuestContext *ctx, uint64_t *sizeOut);
+ size_t sceKernelAvailableFlexibleMemorySize(GuestContext *ctx);
+ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut);
++int sceKernelBatchMap2(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut,
++                       int flags);
+ int sceKernelVirtualQuery(GuestContext *ctx, const void *addr, int flags, OrbisKernelVirtualQueryInfo *info, size_t infoSize);
+ int sceKernelQueryMemoryProtection(GuestContext *ctx, const void *addr, void **start, void **end, int *prot);
+ 
+@@ -123,6 +125,7 @@ void shim_sceKernelReleaseDirectMemory(GuestContext *ctx);
+ void shim_sceKernelCheckedReleaseDirectMemory(GuestContext *ctx);
+ void shim_sceKernelDirectMemoryQuery(GuestContext *ctx);
+ void shim_sceKernelMapDirectMemory(GuestContext *ctx);
++void shim_sceKernelMapDirectMemory2(GuestContext *ctx);
+ void shim_sceKernelGetDirectMemorySize(GuestContext *ctx);
+ void shim_sceKernelAvailableDirectMemorySize(GuestContext *ctx);
+ void shim_sceKernelMapFlexibleMemory(GuestContext *ctx);
+@@ -132,6 +135,7 @@ void shim_sceKernelSetVirtualRangeName(GuestContext *ctx);
+ void shim_sceKernelMprotect(GuestContext *ctx);
+ void shim_sceKernelMtypeprotect(GuestContext *ctx);
+ void shim_sceKernelBatchMap(GuestContext *ctx);
++void shim_sceKernelBatchMap2(GuestContext *ctx);
+ void shim_sceKernelConfiguredFlexibleMemorySize(GuestContext *ctx);
+ void shim_sceKernelAvailableFlexibleMemorySize(GuestContext *ctx);
+ void shim_sceKernelVirtualQuery(GuestContext *ctx);
+diff --git a/pkg/runtime/kernel/threading/ps4_threading.c b/pkg/runtime/kernel/threading/ps4_threading.c
+index 1b64193..0ae369e 100644
+--- a/pkg/runtime/kernel/threading/ps4_threading.c
++++ b/pkg/runtime/kernel/threading/ps4_threading.c
+@@ -283,7 +283,10 @@ void recomp_init_main_thread(GuestContext *ctx) {
+   atomic_store_explicit(&g_main_thread_obj.start_ready, 1, memory_order_relaxed);
+   strncpy(g_main_thread_obj.name, "main", sizeof(g_main_thread_obj.name) - 1);
+   if (ctx->fs_base && ctx->mem_base) {
+-    *(uint64_t *)(ctx->mem_base + ctx->fs_base + 0x10ULL) = (uint64_t)&g_main_thread_obj;
++    // The guest pthread_t is the thread's TCB (guest memory whose first word is its self
++    // pointer, never 0), not the host object: games read through it, e.g. Frostbite takes the
++    // first word as the thread id and treats 0 as a failed create. find_thread_locked accepts it.
++    *(uint64_t *)(ctx->mem_base + ctx->fs_base + 0x10ULL) = ctx->fs_base;
+   }
+   g_current_thread = &g_main_thread_obj;
+   register_thread(&g_main_thread_obj);
+@@ -320,7 +323,7 @@ RecompThread *recomp_init_system_thread(GuestContext *ctx, const char *name) {
+   }
+ 
+   if (ctx->fs_base && ctx->mem_base) {
+-    *(uint64_t *)(ctx->mem_base + ctx->fs_base + 0x10ULL) = (uint64_t)t;
++    *(uint64_t *)(ctx->mem_base + ctx->fs_base + 0x10ULL) = ctx->fs_base;
+   }
+   g_current_ctx = ctx;
+   g_current_thread = t;
+@@ -875,13 +878,13 @@ static int do_create_thread(GuestContext *ctx, uint64_t thread_ptr_addr, const P
+   t->ctx = child_ctx;
+ 
+   if (child_ctx->fs_base && child_ctx->mem_base) {
+-    *(uint64_t *)(child_ctx->mem_base + child_ctx->fs_base + 0x10ULL) = (uint64_t)t;
++    *(uint64_t *)(child_ctx->mem_base + child_ctx->fs_base + 0x10ULL) = child_ctx->fs_base;
+   }
+ 
+   register_thread(t);
+ 
+   if (thread_ptr_addr) {
+-    *(uint64_t *)(ctx->mem_base + thread_ptr_addr) = (uint64_t)t;
++    *(uint64_t *)(ctx->mem_base + thread_ptr_addr) = child_ctx->fs_base ? child_ctx->fs_base : (uint64_t)t;
+   }
+ 
+   int ret = pthread_create(&t->host_thread, NULL, recomp_host_thread_runner, t);
+@@ -929,7 +932,18 @@ static int create_from_guest(GuestContext *ctx, uint64_t name_addr) {
+   if (name_addr && name_addr < ctx->mem_size) name = (const char *)(ctx->mem_base + name_addr);
+   const PthreadAttr *attr = NULL;
+   if (ctx->rsi) attr = (const PthreadAttr *)(uintptr_t)*(uint64_t *)(ctx->mem_base + ctx->rsi);
+-  return do_create_thread(ctx, ctx->rdi, attr, ctx->rdx, ctx->rcx, name, NULL, NULL);
++  static int trace = -1;
++  if (trace < 0) trace = getenv("PS4_THREAD_TRACE") != NULL;
++  const uint64_t entry = ctx->rdx, arg = ctx->rcx;
++  const uint64_t arg0 = trace && arg && arg + 16 <= ctx->mem_size ? *(uint64_t *)(ctx->mem_base + arg) : 0;
++  const int rc = do_create_thread(ctx, ctx->rdi, attr, entry, arg, name, NULL, NULL);
++  if (trace) {
++    const uint64_t arg0_after = arg && arg + 16 <= ctx->mem_size ? *(uint64_t *)(ctx->mem_base + arg) : 0;
++    fprintf(stderr, "[thread-trace] create '%s' entry=0x%llx arg=0x%llx [arg]=0x%llx [arg]after=0x%llx rc=%d\n",
++            name ? name : "", (unsigned long long)entry, (unsigned long long)arg, (unsigned long long)arg0,
++            (unsigned long long)arg0_after, rc);
++  }
++  return rc;
+ }
+ 
+ void shim_pthread_create(GuestContext *ctx) { RET_POSIX(create_from_guest(ctx, 0)); }
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
+index 74ef47d..3a1cba2 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
+@@ -1,3 +1,6 @@
++#include <string>
++#include <mutex>
++#include <mach/mach_time.h>
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ // PS4Recomp - the Metal 3 renderer backend (ps4_gnm_backend_metal3.h). Each method is the Metal 3
+ // code of the renderer site named in its comment (ps4_gnm_draw.mm before the backend seam).
+@@ -86,6 +89,59 @@
+     return true;
+ }
+ 
++
++// PS4_GNM_HANG_REPORT_MS (debug): watch any command buffer (upload, side queue). Call before its
++// commit. If it has not completed hang_ms after this call, log what Metal says about it.
++void ps4gnm_watch_cb(id<MTLCommandBuffer> cb, const char* what) {
++    static const long hang_ms = getenv("PS4_GNM_HANG_REPORT_MS") ? atol(getenv("PS4_GNM_HANG_REPORT_MS")) : 0;
++    if (hang_ms <= 0 || !cb) return;
++    auto done = std::make_shared<std::atomic<bool>>(false);
++    [cb addCompletedHandler:^(id<MTLCommandBuffer>) { done->store(true, std::memory_order_release); }];
++    for (long k = 1; k <= 3; k++) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (hang_ms * k + 250) * NSEC_PER_MSEC),
++                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++            if (done->load(std::memory_order_acquire)) return;
++            static const char* names[] = {"NotEnqueued", "Enqueued", "Committed", "Scheduled", "Completed", "Error"};
++            const MTLCommandBufferStatus st = cb.status;
++            fprintf(stderr, "[gnm-hang] %s command buffer '%s' (queue '%s') not complete %.1f s after creation: Metal status %s; GPU %s\n",
++                    what, cb.label ? cb.label.UTF8String : "?", cb.commandQueue.label ? cb.commandQueue.label.UTF8String : "?",
++                    (hang_ms * k + 250) / 1000.0, st <= 5 ? names[st] : "?", cb.GPUStartTime > 0 ? "started" : "NEVER STARTED");
++        });
++    }
++}
++
++
++// PS4_GNM_HANG_REPORT_MS (debug): a progress marker on the main queue. After each main encoder
++// the command buffer signals g_prog.ev with the next number, and the number's encoder label is
++// kept; at a hang the event's value names the last finished encoder, and the next one is stuck.
++namespace {
++struct Progress {
++    id<MTLSharedEvent> ev = nil;
++    uint64_t n = 0;                       // encoder thread only
++    std::mutex mu;
++    static constexpr size_t kRing = 8192;
++    std::string label[kRing];
++};
++Progress g_prog;
++bool ProgressOn() {
++    static const bool on = getenv("PS4_GNM_HANG_REPORT_MS") != nullptr;
++    return on;
++}
++} // namespace
++
++void ps4gnm_progress_report(const char* why) {
++    if (!ProgressOn() || !g_prog.ev) return;
++    const uint64_t done = g_prog.ev.signaledValue;
++    std::lock_guard<std::mutex> lk(g_prog.mu);
++    const uint64_t last = g_prog.n;
++    fprintf(stderr, "[gnm-progress] %s: GPU finished encoder #%llu of %llu encoded\n", why,
++            (unsigned long long)done, (unsigned long long)last);
++    for (uint64_t i = done > 2 ? done - 2 : 1; i <= done + 3 && i <= last; i++)
++        fprintf(stderr, "[gnm-progress]   #%llu %s %s\n", (unsigned long long)i,
++                g_prog.label[i % Progress::kRing].c_str(), i == done + 1 ? "<== STUCK HERE (first not finished)" :
++                i <= done ? "(finished)" : "(waiting)");
++}
++
+ // EnsureCmd / SampledTexture (S.upload_cmd): commandBuffer or commandBufferWithDescriptor with
+ // MTLCommandBufferErrorOptionEncoderExecutionStatus; the upload command buffer logs its failure.
+ void Metal3Backend::BeginCmd(GnmCmdTarget t, NSString* label, bool encoder_status) {
+@@ -119,6 +175,7 @@
+         UseTarget(prev);
+     }
+     FinishTimes(u, u.cmd);
++    ps4gnm_watch_cb(u.cmd, "upload");
+     [u.cmd commit];
+     u.cmd = nil;
+     commits_.fetch_add(1, std::memory_order_relaxed);
+@@ -155,6 +212,35 @@
+     std::shared_ptr<std::atomic<uint64_t>> handled = handled_[queue];
+     std::shared_ptr<Finished> finished = finished_;
+     main_commits_++;
++    // PS4_GNM_HANG_REPORT_MS (debug): for a command buffer whose completion was not handled in
++    // time, say what Metal itself thinks: never started (waiting behind something), running, or
++    // done with its completion handler stuck (a CPU-side deadlock).
++    static const long hang_ms = getenv("PS4_GNM_HANG_REPORT_MS") ? atol(getenv("PS4_GNM_HANG_REPORT_MS")) : 0;
++    if (hang_ms > 0) {
++        // same clock as GPUStartTime (mach absolute time in seconds)
++        static const auto host_s = [] {
++            mach_timebase_info_data_t tb;
++            mach_timebase_info(&tb);
++            return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9;
++        };
++        const double commit_t = host_s();
++        for (long k = 1; k <= 3; k++) {
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (hang_ms * k + 250) * NSEC_PER_MSEC),
++                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++                if (handled->load(std::memory_order_acquire) >= seq) return;
++                const MTLCommandBufferStatus st = cb.status;
++                static const char* names[] = {"NotEnqueued", "Enqueued", "Committed", "Scheduled", "Completed", "Error"};
++                const double now = host_s();
++                const double gs = cb.GPUStartTime, ge = cb.GPUEndTime;
++                fprintf(stderr, "[gnm-hang] queue %d seq %llu '%s' %.1f s after commit: Metal status %s; GPU %s "
++                        "(started %.2f s ago, ended %s); handled seq %llu\n", queue, (unsigned long long)seq,
++                        cb.label ? cb.label.UTF8String : "?", now - commit_t, st <= 5 ? names[st] : "?",
++                        gs > 0 ? "started" : "NEVER STARTED", gs > 0 ? now - gs : 0.0, ge > 0 ? "yes" : "no",
++                        (unsigned long long)handled->load());
++                if (k == 1) ps4gnm_progress_report("main queue hang");
++            });
++        }
++    }
+     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+         uint64_t h = handled->load(std::memory_order_relaxed);
+         while (h < seq && !handled->compare_exchange_weak(h, seq, std::memory_order_release)) {
+@@ -282,9 +368,24 @@ static MTLStoreAction StoreOf(GnmStore s) {
+         x.fence = 0;
+     }
+     x.waited.clear();
++    const bool had = x.renc || x.cenc || x.blit;
++    NSString* lbl = x.renc ? x.renc.label : x.cenc ? x.cenc.label : x.blit ? x.blit.label : nil;
++    const char* kind = x.renc ? "render" : x.cenc ? "compute" : "blit";
+     if (x.renc) [x.renc endEncoding], x.renc = nil;
+     if (x.cenc) [x.cenc endEncoding], x.cenc = nil;
+     if (x.blit) [x.blit endEncoding], x.blit = nil;
++    if (had && ProgressOn() && cur_ == GnmCmdTarget::Main && x.cmd) {
++        if (!g_prog.ev) g_prog.ev = [queue_.device newSharedEvent];
++        const uint64_t v = ++g_prog.n;
++        {
++            std::lock_guard<std::mutex> lk(g_prog.mu);
++            char b[256];
++            snprintf(b, sizeof(b), "%s encoder '%s' in '%s'", kind, lbl ? lbl.UTF8String : "unlabelled",
++                     x.cmd.label ? x.cmd.label.UTF8String : "?");
++            g_prog.label[v % Progress::kRing] = b;
++        }
++        [x.cmd encodeSignalEvent:g_prog.ev value:v];
++    }
+     NoteEncoderEnded();
+ }
+ 
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+index a106d79..413bda3 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+@@ -651,14 +651,18 @@ void ArmMetaClear(MetaState& m, uint64_t bytes, uint64_t seq) {
+ // (formatting text for every draw would cost more than encoding the draw).
+ struct WorkRec {
+     const char* what = "";
+-    uint64_t a = 0, b = 0;     // draw: VS / PS address; dispatch: CS address
++    uint64_t a = 0, b = 0;     // draw: VS / PS address; dispatch: CS address, b = indirect args (0 if direct)
+     uint32_t n = 0, inst = 0;  // draw: count / instances; dispatch: groups x / y
+     uint32_t extra = 0;        // dispatch: groups z
+     bool dispatch = false;
+     uint64_t pgm = 0;          // dispatch: program hash (gcn_shader_info::pgm_hash, as in captures)
+     uint64_t ticket = 0;       // dispatch: guest memory ticket (fast path), 0 if none
+     uint8_t gm = 0;            // dispatch: 0 plain, 1 guest memory waited for, 2 guest memory fast
++    uint64_t ind = 0;          // draw: guest address of the indirect arguments (0 if direct)
++    bool ind_indexed = false;  // draw: indexed indirect (5 dwords) or not (4)
+ };
++// Guest memory base for WorkLog::Print (indirect dispatch counts in hang reports); set on first use.
++static const uint8_t* g_worklog_mem = nullptr;
+ struct WorkLog {
+     // The most recent records are kept: 64, or 512 with the debug options that print whole
+     // command buffers (PS4_GNM_ENCODER_STATUS, PS4_GNM_HANG_REPORT_MS, PS4_GNM_COMMIT_EACH).
+@@ -680,11 +684,29 @@ void Print(const char* prefix, size_t last) const {
+                 fprintf(stderr, "[gnm-draw]   %s[%llu]: %s dispatch CS=0x%llx groups=%ux%ux%u pgm 0x%llx, guest memory ticket %llu\n",
+                         prefix, (unsigned long long)i, r.what, (unsigned long long)r.a, r.n, r.inst, r.extra,
+                         (unsigned long long)r.pgm, (unsigned long long)r.ticket);
+-            else if (r.dispatch)
++            else if (r.dispatch && r.b && g_worklog_mem) {
++                // indirect: the counts the dispatch reads, as guest memory holds them now
++                const uint32_t* ia = (const uint32_t*)(g_worklog_mem + r.b);
++                fprintf(stderr, "[gnm-draw]   %s[%llu]: %s dispatch CS=0x%llx indirect @0x%llx = %ux%ux%u pgm 0x%llx%s\n",
++                        prefix, (unsigned long long)i, r.what, (unsigned long long)r.a, (unsigned long long)r.b, ia[0],
++                        ia[1], ia[2], (unsigned long long)r.pgm, r.gm == 1 ? ", guest memory (waited for)" : "");
++            } else if (r.dispatch)
+                 fprintf(stderr, "[gnm-draw]   %s[%llu]: %s dispatch CS=0x%llx groups=%ux%ux%u pgm 0x%llx%s\n", prefix,
+                         (unsigned long long)i, r.what, (unsigned long long)r.a, r.n, r.inst, r.extra,
+                         (unsigned long long)r.pgm, r.gm == 1 ? ", guest memory (waited for)" : "");
+-            else if (r.a)
++            else if (r.a && r.ind && g_worklog_mem) {
++                // indirect draw: the arguments it reads, as guest memory holds them now
++                const uint32_t* ia = (const uint32_t*)(g_worklog_mem + r.ind);
++                if (r.ind_indexed)
++                    fprintf(stderr, "[gnm-draw]   %s[%llu]: %s VS=0x%llx PS=0x%llx indirect @0x%llx = indices %u instances %u "
++                            "first index %u base vertex %d first instance %u\n", prefix, (unsigned long long)i, r.what,
++                            (unsigned long long)r.a, (unsigned long long)r.b, (unsigned long long)r.ind, ia[0], ia[1], ia[2],
++                            (int32_t)ia[3], ia[4]);
++                else
++                    fprintf(stderr, "[gnm-draw]   %s[%llu]: %s VS=0x%llx PS=0x%llx indirect @0x%llx = vertices %u instances %u "
++                            "first vertex %u first instance %u\n", prefix, (unsigned long long)i, r.what,
++                            (unsigned long long)r.a, (unsigned long long)r.b, (unsigned long long)r.ind, ia[0], ia[1], ia[2], ia[3]);
++            } else if (r.a)
+                 fprintf(stderr, "[gnm-draw]   %s[%llu]: %s VS=0x%llx PS=0x%llx n=%u inst=%u\n", prefix,
+                         (unsigned long long)i, r.what, (unsigned long long)r.a, (unsigned long long)r.b, r.n, r.inst);
+             else
+@@ -913,6 +935,11 @@ void operator()(GnmBackend* b) const {
+     std::unordered_map<uint64_t, id<MTLSamplerState>> samplers;
+     std::unordered_map<uint64_t, GuestWin> guest_bufs; // key: window base | windows << 48
+     std::unordered_map<uint64_t, MetaState> meta; // cmask / htile address -> state
++    // CMASK of fast-clear color targets drawn into since that CMASK was last written by the guest
++    // (address -> bytes). Metal draws do not update CMASK in guest memory as the CB does on the
++    // console; a dispatch that reads it (NHL 24 builds its UI coverage mask from the UI target's
++    // CMASK) first gets it filled with 0xFF ("not cleared"), see MaterializeDrawnCmask.
++    std::unordered_map<uint64_t, uint64_t> cmask_drawn;
+     std::unordered_map<uint64_t, ColorTarget> dcc; // DCC address -> the color target last drawn with it
+     // fills with a DCC clear code of memory that is no known target's DCC (ClearUndrawnDcc)
+     struct DccFill {
+@@ -2284,7 +2311,33 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
+ // writing work and before the use is encoded. Must run while no encoder of the use is open.
+ // write_site: the use writes the surface (render-target or storage bind, fast clear, resolve or
+ // copy destination); a copy that cannot be encoded then drops the mark (FinishGuestNewer).
++// PS4_GNM_WRITEBACK_SMALL: color surfaces the GPU wrote since the last present (only these are
++// copied back: a surface not written since may sit in memory the game has reused for other data)
++std::unordered_set<uint64_t>& GpuWrittenSincePresent() {
++    static std::unordered_set<uint64_t>& s = *new std::unordered_set<uint64_t>;
++    return s;
++}
++bool WritebackSmallOn() {
++    static const bool on = getenv("PS4_GNM_WRITEBACK_SMALL") != nullptr;
++    return on;
++}
++
+ void RefreshGuestNewer(uint64_t address, id<MTLTexture> tex, bool write_site) {
++    if (write_site && WritebackSmallOn()) GpuWrittenSincePresent().insert(address);
++    // PS4_GNM_WATCH_WRITE=<address>: log GPU writes of that surface and trace the rest of the
++    // submit that writes it (the first 4 times; [gnm-trace] lines follow)
++    static const uint64_t watch = getenv("PS4_GNM_WATCH_WRITE") ? strtoull(getenv("PS4_GNM_WATCH_WRITE"), nullptr, 0) : 0;
++    static int watch_hits = 0;
++    if (write_site && watch && address == watch && watch_hits < 4) {
++        ++watch_hits;
++        fprintf(stderr, "[gnm-watch] GPU write of 0x%llx in present %llu submit %llu (%ux%ux%u fmt %lu)\n",
++                (unsigned long long)address, (unsigned long long)S.present_idx, (unsigned long long)S.submit_idx,
++                tex ? (unsigned)tex.width : 0, tex ? (unsigned)tex.height : 0, tex ? (unsigned)tex.depth : 0,
++                tex ? (unsigned long)tex.pixelFormat : 0ul);
++        S.trace_by_present = false;
++        S.trace_start = S.submit_idx;
++        S.trace_count = 1;
++    }
+     GmApplyInvalidations(); // marks from fast guest memory dispatches that ran (GmQueueStores)
+     // a GPU write encoded while stores of unfinished fast dispatches may still come in: those were
+     // encoded before it, run before it on the GPU, and must not mark the surface once they are known
+@@ -3184,6 +3237,128 @@ void DumpMsl(const Shader* s, const char* msl) {
+     }
+ }
+ 
++// NHL24 ice fix (FIX 22; PS4_NHL24_ICE_FIX=0 disables it). NHL 24's tiled-lighting compute shaders add a
++// specular reflection term (probes + SSR) that makes the ice far too bright here. It is computed in
++// an if/else whose if-branch ends with three assignments clamped with isnan(65504.0), and whose
++// else-branch assigns the same three variables:
++//         _A = (...) + ((... isnan(65504.0) ...) * _w);    (x3: _A, _B, _C)
++//     }
++//     else
++//     {
++//         _A = _x;  _B = _y;  _C = _z;                     (one per line)
++//     }
++// The three values are zeroed right after that block, before any use. Applied only when the
++// shader has exactly one such block. In the NHL 24 1.60 dumps this matches exactly the 27 lighting
++// variants that were edited by hand (shader-fixes/, byte-identical results) and no other shader.
++namespace {
++bool IceLineIsClamp(const std::string& l, std::string* var) {
++    size_t p = l.find_first_not_of(" \t");
++    if (p == std::string::npos || l[p] != '_') return false;
++    size_t e = p + 1;
++    while (e < l.size() && isdigit((unsigned char)l[e])) e++;
++    if (e == p + 1 || l.compare(e, 3, " = ") != 0) return false;
++    if (l.find("isnan(65504.0)") == std::string::npos || l.empty() || l.back() != ';') return false;
++    *var = l.substr(p, e - p);
++    return true;
++}
++bool IceLineIs(const std::string& l, const char* what) {
++    size_t p = l.find_first_not_of(" \t");
++    return p != std::string::npos && l.compare(p, std::string::npos, what) == 0;
++}
++bool IceLineAssigns(const std::string& l, const std::string& var) {
++    size_t p = l.find_first_not_of(" \t");
++    if (p == std::string::npos || l.compare(p, var.size() + 4, var + " = _") != 0) return false;
++    size_t e = p + var.size() + 4;
++    size_t d = e;
++    while (e < l.size() && isdigit((unsigned char)l[e])) e++;
++    return e > d && e + 1 == l.size() && l[e] == ';';
++}
++} // namespace
++
++void IceFixMsl(const Shader* s, std::string& msl) {
++    static const bool on = [] { const char* e = getenv("PS4_NHL24_ICE_FIX"); return !(e && e[0] == '0'); }();
++    if (!on || msl.find("isnan(65504.0)") == std::string::npos) return;
++    // split into lines (start offsets), without the '\n'
++    std::vector<size_t> st;
++    for (size_t p = 0; p < msl.size();) {
++        st.push_back(p);
++        size_t n = msl.find('\n', p);
++        if (n == std::string::npos) break;
++        p = n + 1;
++    }
++    auto line = [&](size_t i) {
++        size_t b = st[i], e = (i + 1 < st.size()) ? st[i + 1] - 1 : msl.size();
++        return msl.substr(b, e - b);
++    };
++    int found = 0;
++    size_t insert_at = 0;
++    std::string indent, a, b, c;
++    for (size_t i = 0; i + 9 < st.size(); i++) {
++        std::string va, vb, vc;
++        if (!IceLineIsClamp(line(i), &va) || !IceLineIsClamp(line(i + 1), &vb) || !IceLineIsClamp(line(i + 2), &vc))
++            continue;
++        if (!IceLineIs(line(i + 3), "}") || !IceLineIs(line(i + 4), "else") || !IceLineIs(line(i + 5), "{") ||
++            !IceLineAssigns(line(i + 6), va) || !IceLineAssigns(line(i + 7), vb) ||
++            !IceLineAssigns(line(i + 8), vc) || !IceLineIs(line(i + 9), "}"))
++            continue;
++        if (++found > 1) break;
++        std::string close = line(i + 3);
++        indent = close.substr(0, close.find('}'));
++        a = va; b = vb; c = vc;
++        insert_at = (i + 10 < st.size()) ? st[i + 10] : msl.size();
++    }
++    if (found != 1) return;
++    std::string ins = indent + "// NHL24 ice fix: drop the specular reflection term (right after it is computed, before any use)\n" +
++                      indent + a + " = 0.0; " + b + " = 0.0; " + c + " = 0.0;\n";
++    msl.insert(insert_at, ins);
++    static std::atomic<int> logged{0};
++    if (logged.fetch_add(1) < 64)
++        fprintf(stderr, "[gnm-msl] NHL24 ice fix applied to shader 0x%llx (%s = %s = %s = 0)\n",
++                (unsigned long long)s->code_addr, a.c_str(), b.c_str(), c.c_str());
++}
++
++// PS4_GNM_MSL_OVERRIDE=<dir>: if <dir>/<ps|cs|vs>_<addr>.metal exists (addr in hex, no 0x), its
++// text replaces the translated MSL of that shader (debugging: edit a shader by hand).
++void MslOverride(const Shader* s, std::string& msl) {
++    static const char* dir = getenv("PS4_GNM_MSL_OVERRIDE");
++    if (!dir) return;
++    char path[1024];
++    snprintf(path, sizeof(path), "%s/%s_%llx.metal", dir,
++             s->hw == GCN_HW_VS ? "vs" : s->hw == GCN_HW_PS ? "ps" : s->hw == GCN_HW_CS ? "cs" : "xx",
++             (unsigned long long)s->code_addr);
++    FILE* f = fopen(path, "rb");
++    if (!f) return;
++    std::string t;
++    char buf[65536];
++    size_t n;
++    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) t.append(buf, n);
++    fclose(f);
++    if (t.empty()) return;
++    // <name>.orig.metal, if present: the translated MSL the edit was made from. The edit replaces
++    // only that exact MSL (another permutation, or a newer translator, would get mismatched code);
++    // otherwise the generated MSL is kept and saved as <name>.new.metal to redo the edit from.
++    char opath[1100];
++    snprintf(opath, sizeof(opath), "%.*s.orig.metal", (int)(strlen(path) - 6), path);
++    if (FILE* o = fopen(opath, "rb")) {
++        std::string orig;
++        while ((n = fread(buf, 1, sizeof(buf), o)) > 0) orig.append(buf, n);
++        fclose(o);
++        if (orig != msl) {
++            char npath[1100];
++            snprintf(npath, sizeof(npath), "%.*s.new.metal", (int)(strlen(path) - 6), path);
++            if (FILE* w = fopen(npath, "wb")) {
++                fwrite(msl.data(), 1, msl.size(), w);
++                fclose(w);
++            }
++            fprintf(stderr, "[gnm-msl] override %s NOT applied: the generated MSL differs from %s (saved as %s)\n",
++                    path, opath, npath);
++            return;
++        }
++    }
++    msl.swap(t);
++    fprintf(stderr, "[gnm-msl] override %s (%zu bytes)\n", path, msl.size());
++}
++
+ // ---- On-disk MSL cache + warm-up -------------------------------------------------------
+ // Every MSL source compiled is stored as <cache>/<fnv64>.metal. At startup background threads
+ // compile the cached sources so shaders seen in earlier sessions are ready (and the system Metal
+@@ -3616,7 +3791,9 @@ bool ReplaceStoredFns(const Shader* vs, const Shader* ps) {
+     // Linking with other stages and RectList shaders need a vertex shader's SPIR-V; those of
+     // pixel and compute shaders are not needed again.
+     if (hw != GCN_HW_VS) gcn_shader_release_code(sh, 0);
+-    const std::string msl_str = FinalMsl(sh, hw);
++    std::string msl_str = FinalMsl(sh, hw);
++    IceFixMsl(s, msl_str);
++    MslOverride(s, msl_str);
+     const char* msl = msl_str.c_str();
+     DumpMsl(s, msl);
+     const uint64_t mh = Fnv(msl, msl_str.size());
+@@ -5927,6 +6104,20 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+                 break;
+             }
+             if (cap::g_pass) cap::NoteBuffer(b.stage, i, v, base, bound_bytes, bd.stride, bb.is_written);
++            if (static const char* ds = getenv("PS4_GNM_DUMP_SHADER_BUFS"); ds) {
++                // debug: the first dwords of each buffer of one shader (code address in hex), first 40 binds
++                static const uint64_t want = strtoull(ds, nullptr, 16);
++                static int nd = 0;
++                if (s->code_addr == want && nd < 40) {
++                    nd++;
++                    const uint32_t* w = (const uint32_t*)(S.ctx->mem_base + bd.base_address);
++                    fprintf(stderr, "[gnm-dumpbuf] submit %llu shader 0x%llx buf %u base 0x%llx size %u groups %u:",
++                            (unsigned long long)S.submit_idx, (unsigned long long)s->code_addr, i,
++                            (unsigned long long)bd.base_address, bd.size_bytes, bc.num_workgroups);
++                    for (uint32_t k = 0; k < bd.size_bytes / 4 && k < 16; ++k) fprintf(stderr, " %08x", w[k]);
++                    fprintf(stderr, "\n");
++                }
++            }
+             if (ShouldTrace()) {
+                 fprintf(stderr, "[gnm-trace]    buf[%u] 0x%llx size %u stride %u%s\n", i, (unsigned long long)base,
+                         bd.size_bytes, bd.stride, bb.is_written ? " written" : "");
+@@ -6703,7 +6894,7 @@ bool FloatCopyExact(MTLPixelFormat f) {
+         }
+         State::MipChain& mc = it->second;
+         if (!mc.sample_view || !(mc.sample_swizzle == img.view_swizzle)) {
+-            mc.sample_view = [mc.tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
++            mc.sample_view = !GnmViewFormatOk(mc.tex, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [mc.tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
+                                                        textureType:mc.tex.textureType
+                                                             levels:NSMakeRange(0, mc.tex.mipmapLevelCount)
+                                                             slices:NSMakeRange(0, TextureTotalSlices(mc.tex))
+@@ -7834,6 +8025,16 @@ uint64_t CmaskSliceBytesOf(const ColorTarget& c) {
+     return tile_max ? (uint64_t)(tile_max + 1u) * 128ull : 0;
+ }
+ 
++// A draw renders into fast-clear color target c: on the console the CB marks the CMASK tiles it
++// touches as not cleared. Remembered for MaterializeDrawnCmask (only the first slice).
++void MarkCmaskDrawn(const ColorTarget& c) {
++    if (!c.fast_clear || !c.cmask_address || c.base_slice != 0) return;
++    const uint64_t bytes = CmaskSliceBytesOf(c);
++    if (!bytes || bytes > (4ull << 20)) return;
++    uint64_t& n = S.cmask_drawn[c.cmask_address];
++    if (bytes > n) n = bytes;
++}
++
+ // seq (optional): the command buffer the clear belongs to. slice / slice_bytes: the draw's
+ // slice of an array whose metadata holds slice_bytes per slice (0: not known, one slice).
+ // The clear covers cleared_bytes / slice_bytes slices from the base. That count does not depend on
+@@ -8014,8 +8215,9 @@ void RememberPipeline(uint64_t stable) {
+     d.vertexFunction = PipelineFn(vs);
+     d.fragmentFunction = ps ? PipelineFn(ps) : nil;
+     // the shaders' MSL hashes, for profilers and GPU captures (as the compute pipelines' label)
+-    d.label = [NSString stringWithFormat:@"vs %016llx ps %016llx", (unsigned long long)vs->msl_hash,
+-                                         (unsigned long long)ps_mh];
++    // NHL24: guest address labels, for MTL_SHADER_VALIDATION_ENABLE_PIPELINES=vs-<addr>-ps-<addr>,...
++    d.label = [NSString stringWithFormat:@"vs-%llx-ps-%llx", (unsigned long long)vs->code_addr,
++                                         (unsigned long long)(ps ? ps->code_addr : 0)];
+     for (int i = 0; i < 8; ++i) {
+         if (!color_fmt[i]) continue;
+         MTLRenderPipelineColorAttachmentDescriptor* ca = d.colorAttachments[i];
+@@ -9038,6 +9240,112 @@ bool ArgsPatchAvailable() {
+ // Without the kernel the copy is made on the CPU from the final record (counted as on the CPU). A
+ // record that pending GPU work writes, or one that cannot be copied (no arena memory), is used as
+ // it is and counted ("record offsets unchecked"): such a draw is never skipped for this.
++// ---- Indirect draw size check (NHL 24 freeze at the post-goal 3D stats board) ----------------
++// An indirect draw whose arguments the GPU wrote just before (DRAW_INDIRECT VS 0xf0005e00 PS
++// 0xf01d6000 after CS 0xf0005a00) sometimes reads garbage counts: the draw then runs for minutes,
++// its command buffer never completes and the game freezes with no Metal error. Before such a draw
++// starts a render pass, bb_clamp_draw copies its 4 or 5 argument dwords to scratch, or zeros when
++// a count is out of range (the draw then does nothing), and records what it refused.
++// PS4_GNM_INDIRECT_DRAW_MAX=<vertices> overrides the limit (default 1<<24 vertices or indices,
++// 1<<16 instances, 1<<26 in all; 0 = no check).
++struct DrawClampKernel {
++    id<MTLComputePipelineState> pso = nil;
++    id<MTLBuffer> log = nil; // [0] refusals, [1..2] VS lo/hi, [3..7] the refused dwords
++    uint32_t logged = 0;
++    bool tried = false;
++    uint64_t mid_pass = 0;   // indirect draws inside an open render pass (not checked)
++};
++
++DrawClampKernel& GetDrawClampKernel() {
++    static DrawClampKernel k;
++    if (k.tried) return k;
++    k.tried = true;
++    static const char* kSrc = R"(#include <metal_stdlib>
++using namespace metal;
++struct DrawClampParams { uint max_count; uint max_inst; uint max_total; uint ndw; uint vs_lo; uint vs_hi; };
++kernel void bb_clamp_draw(const device uint* in [[buffer(0)]], device uint* out [[buffer(1)]],
++                          device uint* lg [[buffer(2)]], constant DrawClampParams& p [[buffer(3)]]) {
++    const uint c = in[0], n = in[1];
++    const bool bad = c > p.max_count || n > p.max_inst || ulong(c) * ulong(n) > ulong(p.max_total);
++    if (bad) {
++        atomic_fetch_add_explicit((device atomic_uint*)&lg[0], 1u, memory_order_relaxed);
++        lg[1] = p.vs_lo; lg[2] = p.vs_hi;
++        for (uint i = 0; i < 5; i++) lg[3 + i] = i < p.ndw ? in[i] : 0u;
++        for (uint i = 0; i < p.ndw; i++) out[i] = 0u;
++    } else {
++        for (uint i = 0; i < p.ndw; i++) out[i] = in[i];
++    }
++}
++)";
++    NSError* err = nil;
++    id<MTLLibrary> lib = [S.dev newLibraryWithSource:[NSString stringWithUTF8String:kSrc] options:nil error:&err];
++    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"bb_clamp_draw"] : nil;
++    if (fn) k.pso = [S.dev newComputePipelineStateWithFunction:fn error:&err];
++    k.log = [S.dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
++    if (k.log) {
++        memset(k.log.contents, 0, 64);
++        S.be->MakeResident(k.log, GnmResidencyClass::Builtin);
++    }
++    if (!k.pso || !k.log) {
++        fprintf(stderr, "[gnm-indirect] draw size check kernel unavailable: %s\n",
++                err ? err.localizedDescription.UTF8String : "no buffer");
++        k.pso = nil;
++    }
++    return k;
++}
++
++void LogClampedDraws(DrawClampKernel& k) {
++    if (!k.log) return;
++    const volatile uint32_t* l = (const volatile uint32_t*)k.log.contents;
++    const uint32_t n = l[0];
++    if (n == k.logged) return;
++    const uint32_t prev = k.logged;
++    k.logged = n;
++    if (prev < 16 || (n & (n - 1)) == 0 || (n ^ prev) > prev)
++        fprintf(stderr, "[gnm-indirect] refused indirect draw #%u: VS 0x%llx args %u %u %u %u %u (skipped)\n", n,
++                (unsigned long long)(((uint64_t)l[2] << 32) | l[1]), l[3], l[4], l[5], l[6], l[7]);
++}
++
++// Checks an indirect draw's arguments on a compute encoder before its render pass begins. On
++// success *buf/*off are replaced by the checked copy. Not done inside an open render pass (that
++// would split the pass); those draws are counted.
++void ClampIndirectDrawArgs(uint64_t vs_addr, bool indexed, __strong id<MTLBuffer>* buf, uint64_t* off) {
++    static const uint32_t max_count = [] {
++        const char* e = getenv("PS4_GNM_INDIRECT_DRAW_MAX");
++        return e ? (uint32_t)strtoul(e, nullptr, 0) : (1u << 24);
++    }();
++    if (!max_count || !*buf || !BackendHas(kGnmCapCompute)) return;
++    DrawClampKernel& k = GetDrawClampKernel();
++    if (!k.pso) return;
++    LogClampedDraws(k);
++    if (S.be->OpenEncoder() == GnmEncoder::Render) {
++        if ((++k.mid_pass & (k.mid_pass - 1)) == 0)
++            fprintf(stderr, "[gnm-indirect] %llu indirect draws inside an open render pass were not checked\n",
++                    (unsigned long long)k.mid_pass);
++        return;
++    }
++    id<MTLBuffer> ob = nil;
++    size_t ooff = 0;
++    void* unused = nullptr;
++    if (!S.arena.Alloc(S.dev, 32, 16, &ob, &ooff, &unused)) return;
++    ComputeEncoder();
++    const uint32_t ndw = indexed ? 5u : 4u;
++    const uint32_t params[6] = {max_count, 1u << 16, 1u << 26, ndw, (uint32_t)vs_addr, (uint32_t)(vs_addr >> 32)};
++    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
++    S.be->SetComputePipeline(k.pso);
++    S.be->BindBuffer(GnmStage::Compute, 0, *buf, *off);
++    S.be->BindBuffer(GnmStage::Compute, 1, ob, ooff);
++    S.be->BindBuffer(GnmStage::Compute, 2, k.log, 0);
++    S.be->BindBytes(GnmStage::Compute, 3, params, sizeof(params));
++    S.be->Dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
++    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
++    S.n_cbarriers += 2;
++    S.cbarriers_total += 2;
++    g_cstate.Reset(S.be->EncoderSerial()); // the kernel's bindings replaced the tracked ones
++    *buf = ob;
++    *off = ooff;
++}
++
+ void IndirectRecordOffsets(const DrawArgs& a, uint32_t vertex_offset, uint32_t instance_offset, __strong id<MTLBuffer>* buf,
+                            uint64_t* off) {
+     const uint32_t n = a.indexed ? 5 : 4;
+@@ -9841,6 +10149,51 @@ void DumpAfterWork(id<MTLTexture> rt, const char* what) {
+     if (!WriteTexturePng(rt, path)) fprintf(stderr, "[gnm-draw] dump draw: cannot write %s\n", path);
+ }
+ 
++// PS4_GNM_DUMP_STEPS_RT=<address>: on the present requested by the PS4_PAD_CTL "dumpdraws"
++// command, write that target's raw texels after every draw that renders to it and every compute
++// dispatch that binds it as a storage image, in order:
++// step_<present>_<seq>_<what>_f<fmt>_<w>x<h>_<bpp>.raw (to follow one pixel through the passes).
++uint64_t StepsDumpAddr() {
++    static const uint64_t a = getenv("PS4_GNM_DUMP_STEPS_RT") ? strtoull(getenv("PS4_GNM_DUMP_STEPS_RT"), nullptr, 0) : 0;
++    return a;
++}
++bool StepsDumpActive() { return StepsDumpAddr() && S.present_idx == s_req_draws_present && getenv("PS4_SCREENSHOT_DIR"); }
++void DumpStepRaw(id<MTLTexture> t, const char* what) {
++    if (!t || t.textureType != MTLTextureType2D) return;
++    size_t bpp = 0;
++    switch (t.pixelFormat) {
++    case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Uint: bpp = 1; break;
++    case MTLPixelFormatR16Float: case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Uint: bpp = 2; break;
++    case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float: case MTLPixelFormatRGBA8Unorm:
++    case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatR32Float:
++    case MTLPixelFormatRG16Float: case MTLPixelFormatR32Uint: case MTLPixelFormatRGBA8Unorm_sRGB: bpp = 4; break;
++    case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA16Uint: bpp = 8; break;
++    case MTLPixelFormatRGBA32Float: case MTLPixelFormatRGBA32Uint: bpp = 16; break;
++    default: break;
++    }
++    static int seq = 0;
++    if (!bpp) {
++        fprintf(stderr, "[gnm-steps] %03d %s: format %lu not dumped\n", seq++, what, (unsigned long)t.pixelFormat);
++        return;
++    }
++    Commit();
++    WaitAll();
++    std::vector<uint8_t> raw;
++    const size_t w = t.width, h = t.height;
++    if (!S.tex->ReadRaw(t, &raw) || raw.size() < w * h * bpp) {
++        fprintf(stderr, "[gnm-steps] %03d %s: read failed\n", seq++, what);
++        return;
++    }
++    char path[1024];
++    snprintf(path, sizeof(path), "%s/step_%llu_%03d_%s_f%lu_%zux%zu_%zu.raw", getenv("PS4_SCREENSHOT_DIR"),
++             (unsigned long long)S.present_idx, seq, what, (unsigned long)t.pixelFormat, w, h, bpp);
++    if (FILE* f = fopen(path, "wb")) {
++        fwrite(raw.data(), 1, w * h * bpp, f);
++        fclose(f);
++    }
++    fprintf(stderr, "[gnm-steps] %03d %s -> %s\n", seq++, what, path);
++}
++
+ // PS4_GNM_DUMP_RT=<present index>: write every GPU color target as PNG (debugging)
+ // traced indirect draws: argument address and a label, printed with their final arguments
+ // when the targets are dumped (after the GPU finished the frame)
+@@ -12319,6 +12672,7 @@ void EncodeTessDraw(DrawRec& r) {
+         if (!c.enabled || !(mrt_mask & (1u << i))) continue;
+         if (!c.mtl_format) continue;
+         if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
++        MarkCmaskDrawn(c);
+         RegisterDcc(c);
+         const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
+                                    BackendHas(kGnmCapCompute | kGnmCapCopies) &&
+@@ -12785,6 +13139,7 @@ void EncodeGsDraw(DrawRec& r) {
+         if (!c.enabled || !(mrt_mask & (1u << i))) continue;
+         if (!c.mtl_format) continue;
+         if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
++        MarkCmaskDrawn(c);
+         RegisterDcc(c);
+         const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
+                                    BackendHas(kGnmCapCompute | kGnmCapCopies) &&
+@@ -13717,6 +14072,7 @@ void DrawEncode(DrawRec& r) {
+                 continue;
+             }
+             if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
++        MarkCmaskDrawn(c);
+             RegisterDcc(c);
+             const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
+                                        BackendHas(kGnmCapCompute | kGnmCapCopies) &&
+@@ -14271,6 +14627,8 @@ void DrawEncode(DrawRec& r) {
+         if (S.be->OpenEncoder() == GnmEncoder::Render) {
+             key.has_hazard = HasPassAttachmentHazard(S.pass, vs, vs_flat, ps, ps_flat);
+         }
++        // indirect draw: check its counts before the pass begins (a compute encoder cannot run inside it)
++        if (indirect && !rect && arg_buf) ClampIndirectDrawArgs(vs_addr, indexed, &arg_buf, &arg_off);
+         if (!BeginPass(key, clr, hold, true, allow_depth_omit)) {
+             NoteSkip(SkipReason::PassBegin);
+             return;
+@@ -14473,6 +14831,10 @@ void DrawEncode(DrawRec& r) {
+             wr.b = ps_addr;
+             wr.n = args.count;
+             wr.inst = inst;
++            if (indirect) {
++                wr.ind = args.indirect_addr;
++                wr.ind_indexed = args.indexed;
++            }
+             LogWork(wr);
+         }
+         if (trace)
+@@ -14491,6 +14853,15 @@ void DrawEncode(DrawRec& r) {
+             snprintf(what, sizeof(what), "ps%llx_rt%llx", (unsigned long long)ps_addr, (unsigned long long)rs.color[0].address);
+             DumpAfterWork(key.color[0], what);
+         }
++        if (StepsDumpActive()) {
++            for (int mi = 0; mi < 8; ++mi) {
++                if (!key.color[mi] || rs.color[mi].address != StepsDumpAddr()) continue;
++                char what[64];
++                snprintf(what, sizeof(what), "ps%llx_mrt%d", (unsigned long long)ps_addr, mi);
++                DumpStepRaw(key.color[mi], what);
++                break;
++            }
++        }
+         if (trace) {
+             fprintf(stderr, "[gnm-trace] %s\n", desc);
+             if (indirect) {
+@@ -14631,6 +15002,115 @@ void GmCommandBufferFailed(const std::vector<std::shared_ptr<GmTicket>>& tickets
+     GmNotify();
+ }
+ 
++// ---- Indirect dispatch size check (NHL 24) ---------------------------------------------
++// A guest DISPATCH_INDIRECT reads its group counts from guest memory on the GPU. NHL 24 computes
++// them in a 1x1x1 kernel (CS 0xf0013b00: x = a * b, y = z = 1); now and then one comes out huge and
++// the dispatch runs for minutes: the command buffer never completes, no flip completes, the game
++// freezes and WindowServer can starve. Each such dispatch first runs bb_clamp_dispatch, which copies
++// the three counts to scratch, or zeros when one is out of range (the dispatch then does nothing),
++// and records the shader and the counts it refused in a shared buffer the CPU logs.
++// PS4_GNM_INDIRECT_MAX_GROUPS overrides the total-group limit (default 1<<20, 0 = no check).
++namespace {
++struct ClampKernel {
++    id<MTLComputePipelineState> pso = nil;
++    id<MTLBuffer> log = nil; // [0] refusals, [1..5] last: shader lo, hi, x, y, z
++    uint32_t logged = 0;
++    uint32_t max_logged = 0; // largest accepted total printed so far
++    bool tried = false;
++};
++
++ClampKernel& GetClampKernel() {
++    static ClampKernel k;
++    if (k.tried) return k;
++    k.tried = true;
++    static const char* kSrc = R"(#include <metal_stdlib>
++using namespace metal;
++struct ClampParams { uint max_dim; uint max_total; uint shader_lo; uint shader_hi; };
++kernel void bb_clamp_dispatch(const device uint* in [[buffer(0)]], device uint* out [[buffer(1)]],
++                              device uint* lg [[buffer(2)]], constant ClampParams& p [[buffer(3)]]) {
++    const uint x = in[0], y = in[1], z = in[2];
++    const ulong total = ulong(x) * ulong(y) * ulong(z);
++    const bool bad = x > p.max_dim || y > p.max_dim || z > p.max_dim || total > ulong(p.max_total);
++    if (bad) {
++        atomic_fetch_add_explicit((device atomic_uint*)&lg[0], 1u, memory_order_relaxed);
++        lg[1] = p.shader_lo; lg[2] = p.shader_hi; lg[3] = x; lg[4] = y; lg[5] = z;
++        out[0] = 0u; out[1] = 0u; out[2] = 0u;
++    } else {
++        out[0] = x; out[1] = y; out[2] = z;
++        // diagnostics: the largest accepted total and its dims / shader (lg[6..11])
++        const uint t32 = uint(min(total, ulong(0xffffffffu)));
++        if (t32 > atomic_fetch_max_explicit((device atomic_uint*)&lg[6], t32, memory_order_relaxed)) {
++            lg[7] = x; lg[8] = y; lg[9] = z; lg[10] = p.shader_lo; lg[11] = p.shader_hi;
++        }
++    }
++}
++)";
++    NSError* err = nil;
++    id<MTLLibrary> lib = [S.dev newLibraryWithSource:[NSString stringWithUTF8String:kSrc] options:nil error:&err];
++    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"bb_clamp_dispatch"] : nil;
++    if (fn) k.pso = [S.dev newComputePipelineStateWithFunction:fn error:&err];
++    k.log = [S.dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
++    if (k.log) {
++        memset(k.log.contents, 0, 64);
++        S.be->MakeResident(k.log, GnmResidencyClass::Builtin);
++    }
++    if (!k.pso || !k.log) {
++        fprintf(stderr, "[gnm-indirect] size check kernel unavailable: %s\n",
++                err ? err.localizedDescription.UTF8String : "no buffer");
++        k.pso = nil;
++    }
++    return k;
++}
++
++// Logs the refusals the GPU recorded so far (one dispatch behind at least: read without waiting).
++void LogClampedDispatches(ClampKernel& k) {
++    if (!k.log) return;
++    const volatile uint32_t* l = (const volatile uint32_t*)k.log.contents;
++    if (const uint32_t mx = l[6]; mx > k.max_logged && mx >= 2 * k.max_logged) {
++        k.max_logged = mx;
++        fprintf(stderr, "[gnm-indirect] largest accepted indirect dispatch so far: %u groups (%u x %u x %u), CS 0x%llx\n", mx,
++                l[7], l[8], l[9], (unsigned long long)(((uint64_t)l[11] << 32) | l[10]));
++    }
++    const uint32_t n = l[0];
++    if (n == k.logged) return;
++    const uint32_t prev = k.logged;
++    k.logged = n;
++    // the first 16, then at powers of two
++    if (prev < 16 || (n & (n - 1)) == 0 || (n ^ prev) > prev)
++        fprintf(stderr, "[gnm-indirect] refused indirect dispatch #%u: CS 0x%llx groups %u x %u x %u (skipped)\n", n,
++                (unsigned long long)(((uint64_t)l[2] << 32) | l[1]), l[3], l[4], l[5]);
++}
++
++// Runs the check on the open compute encoder: on success *out_buf/*out_off hold the checked
++// counts to dispatch with. The kernel's bindings replace the tracked ones (g_cstate is reset).
++bool ClampIndirectArgs(uint64_t shader_addr, id<MTLBuffer> ab, uint64_t aoff, __strong id<MTLBuffer>* out_buf,
++                       size_t* out_off) {
++    static const uint32_t max_total = [] {
++        const char* e = getenv("PS4_GNM_INDIRECT_MAX_GROUPS");
++        return e ? (uint32_t)strtoul(e, nullptr, 0) : (1u << 20);
++    }();
++    if (!max_total) return false;
++    ClampKernel& k = GetClampKernel();
++    if (!k.pso) return false;
++    LogClampedDispatches(k);
++    void* unused = nullptr;
++    if (!S.arena.Alloc(S.dev, 16, 16, out_buf, out_off, &unused)) return false;
++    const uint32_t params[4] = {1u << 16, max_total, (uint32_t)shader_addr, (uint32_t)(shader_addr >> 32)};
++    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
++    S.be->SetComputePipeline(k.pso);
++    S.be->BindBuffer(GnmStage::Compute, 0, ab, aoff);
++    S.be->BindBuffer(GnmStage::Compute, 1, *out_buf, *out_off);
++    S.be->BindBuffer(GnmStage::Compute, 2, k.log, 0);
++    S.be->BindBytes(GnmStage::Compute, 3, params, sizeof(params));
++    S.be->Dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
++    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeBuffers);
++    S.n_cbarriers += 2;
++    S.cbarriers_total += 2;
++    g_cstate.Reset(S.be->EncoderSerial()); // the kernel's bindings replaced the tracked ones
++    return true;
++}
++} // namespace
++
+ // Binds and encodes one dispatch of r's shader: on `forced` (a re-run on the second queue) or on
+ // the open compute encoder (nil). args: indirect arguments to dispatch with instead of r's size
+ // (a guest memory pass: the gate's). tex_out: records the textures bound; tex_in: binds these
+@@ -14644,7 +15124,21 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+     if (!forced && labels && S.be->OpenEncoder() == GnmEncoder::Compute) S.be->EndEncoder();
+     if (!forced) ComputeEncoder();
+     const GnmComputeSink enc{S.be.get(), forced}; // forced: a queue2 encoder; nil: the backend's
++    // guest indirect dispatch on the main encoder: check its group counts first (before this
++    // shader's bindings, which the check would replace)
++    id<MTLBuffer> checked_args = nil;
++    size_t checked_off = 0;
++    if (!forced && !args && r.indirect_addr) {
++        id<MTLBuffer> ab;
++        uint64_t aoff;
++        if (GuestBuffer(r.indirect_addr, 12, GuestAccess::Read, &ab, &aoff)) {
++            if (S.be->OpenEncoder() != GnmEncoder::Compute) ComputeEncoder(); // GuestBuffer may end it
++            if (!ClampIndirectArgs(r.addr, ab, aoff, &checked_args, &checked_off)) checked_args = nil;
++        }
++        if (S.be->OpenEncoder() != GnmEncoder::Compute) ComputeEncoder();
++    }
+     uint64_t serial = forced ? 0 : S.be->EncoderSerial();
++    const uint64_t checked_serial = serial; // the encoder the check ran on
+     if (!forced && labels)
+         S.be->SetEncoderLabel([NSString stringWithFormat:@"CS 0x%llx %ux%ux%u x %lux%lux%lu%s", (unsigned long long)r.addr, r.dim_x,
+                                                r.dim_y, r.dim_z, (unsigned long)tg.width, (unsigned long)tg.height,
+@@ -14682,6 +15176,9 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+     }
+     if (args) {
+         enc.DispatchIndirect(args, args_off, tg);
++    } else if (checked_args && S.be->EncoderSerial() == checked_serial) {
++        // same encoder as the check (its barrier orders the two); otherwise the unchecked path
++        enc.DispatchIndirect(checked_args, checked_off, tg);
+     } else if (r.indirect_addr) {
+         id<MTLBuffer> ab;
+         uint64_t off;
+@@ -14696,6 +15193,15 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+         enc.Dispatch(MTLSizeMake(r.dim_x, r.dim_y, r.dim_z), tg);
+     }
+     if (!forced) S.pending = true;
++    if (!forced && StepsDumpActive()) {
++        for (auto& [addr, tex] : S.storage_bound) {
++            if (addr != StepsDumpAddr()) continue;
++            char what[64];
++            snprintf(what, sizeof(what), "cs%llx", (unsigned long long)r.addr);
++            DumpStepRaw(tex, what);
++            break;
++        }
++    }
+     // the dispatch is encoded: its buffer stores happen. A guest memory dispatch's stores happen
+     // only if its pass ran (the gate's verdict): GmRunSync and GmDispatchFast hand them on then.
+     if (!r.cs->info.uses_guest_memory) FlushBufferStores();
+@@ -15332,7 +15838,7 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
+     if (cs->bg_pso_started) return;
+     cs->bg_pso_started = true;
+     const std::shared_ptr<ps4gnm_kernels::Job> kjob = cs->kjob;
+-    const uint64_t uid = cs->uid, msl_hash = cs->msl_hash;
++    const uint64_t uid = cs->uid, msl_hash = cs->msl_hash, code_addr = cs->code_addr;
+     const bool store = cs->lib_stage == ps4gnm_lib_store::kKernel;
+     const ps4gnm_lib_store::Key lib_key = cs->lib_key;
+     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+@@ -15344,7 +15850,8 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
+         MTLComputePipelineDescriptor* cpd = [MTLComputePipelineDescriptor new];
+         cpd.computeFunction = fn;
+         if (wg > 0 && wg <= 1024) cpd.maxTotalThreadsPerThreadgroup = (NSUInteger)wg;
+-        cpd.label = [NSString stringWithFormat:@"cs %016llx", (unsigned long long)msl_hash];
++        // NHL24: guest address labels, for MTL_SHADER_VALIDATION_ENABLE_PIPELINES=cs-<addr>,...
++        cpd.label = [NSString stringWithFormat:@"cs-%llx", (unsigned long long)code_addr];
+         const uint64_t ck[2] = {msl_hash, wg};
+         const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
+         ps4gnm_pso_archive::Attach(cpd);
+@@ -15503,6 +16010,54 @@ static MainMark Now() {
+     bool operator!=(const MainMark& o) const { return memcmp(v, o.v, sizeof(v)) != 0; }
+ };
+ 
++// Before a dispatch: the CMASK of a fast-clear color target that draws rendered into since the
++// guest last wrote that CMASK is filled with 0xFF on the GPU when the dispatch reads it, as the
++// console's CB would have marked the drawn tiles (the whole slice is marked: tiles no draw touched
++// hold the clear color, so a reader that treats them as drawn sees the same pixels). A dispatch
++// that writes it (the per-frame CMASK clear) makes it the guest's again.
++// NHL 24 (Frostbite) builds the UI coverage mask its final composite uses from the UI target's
++// CMASK; left all zero, no UI was ever composited (menus invisible).
++static void MaterializeDrawnCmask(const Shader* cs, const std::vector<uint32_t>& flat) {
++    if (!cs) return;
++    for (uint32_t i = 0; i < cs->bufs.size() && !S.cmask_drawn.empty(); ++i) {
++        const gcn_buffer_binding& bb = cs->bufs[i];
++        if (bb.type != GCN_BUFFER_GUEST) continue;
++        uint32_t v[4];
++        gcn_buffer_desc bd{};
++        if (!gcn_shader_fetch_buffer_sharp(cs->sh, i, flat.data(), cs->code_addr, v)) continue;
++        gcn_decode_buffer(v, &bd);
++        if (!bd.base_address || !bd.size_bytes || bd.size_bytes >= 0x80000000u) continue;
++        const uint64_t lo = bd.base_address, hi = lo + bd.size_bytes;
++        for (auto it = S.cmask_drawn.begin(); it != S.cmask_drawn.end();) {
++            const uint64_t a = it->first, n = it->second;
++            if (!(lo < a + n && hi > a)) { ++it; continue; }
++            if (bb.is_written) { // the guest rewrites it (a clear): drawn state starts over
++                it = S.cmask_drawn.erase(it);
++                continue;
++            }
++            if (S.async.in_scope) { ++it; continue; } // not on asynchronous compute
++            id<MTLBuffer> mb = nil;
++            uint64_t off = 0;
++            if (GuestBuffer(a, n, GuestAccess::Write, &mb, &off)) {
++                static int logged;
++                if (logged < 8) {
++                    logged++;
++                    fprintf(stderr, "[gnm-cmask] shader 0x%llx reads drawn CMASK 0x%llx (%llu bytes): marked not cleared\n",
++                            (unsigned long long)cs->code_addr, (unsigned long long)a, (unsigned long long)n);
++                }
++                EndEncoders();
++                EnsureCmd();
++                S.be->BeginCopies();
++                S.be->FillBuffer(mb, off, n, 0xFF);
++                S.be->EndEncoder();
++                S.pending = true;
++                NoteGpuWrite(a, n);
++            }
++            it = S.cmask_drawn.erase(it);
++        }
++    }
++}
++
+ void DispatchEncode(DispatchRec*& rp) {
+     const AliasJob alias_job;
+     DispatchRec& r = *rp;
+@@ -15576,7 +16131,7 @@ void DispatchEncode(DispatchRec*& rp) {
+             // Names the kernel by its MSL hash (<hash>.metal in the MSL cache) in Instruments' Shader
+             // Timeline and GPU captures, which otherwise show every guest shader as "main0".
+             // Binary archive lookups ignore pipeline labels.
+-            cpd.label = [NSString stringWithFormat:@"cs %016llx", (unsigned long long)cs->msl_hash];
++            cpd.label = [NSString stringWithFormat:@"cs-%llx", (unsigned long long)cs->code_addr];
+             const uint64_t ck[2] = {cs->msl_hash, wg};
+             const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
+             ps4gnm_pso_archive::Attach(cpd);
+@@ -15621,6 +16176,7 @@ void DispatchEncode(DispatchRec*& rp) {
+         // Metadata clears (CMASK/HTILE written by a compute shader): track instead of running
+         // (shadPS4 Rasterizer::IsComputeMetaClear)
+         std::vector<uint32_t>& flat = r.flat;
++        if (!S.cmask_drawn.empty()) MaterializeDrawnCmask(cs, flat);
+         // HLE buffer copy compute shader (shadPS4 ExecuteCopyShaderHLE, pgm_hash 0xfefebf9f /
+         // msl_hash 0xbbefe89a74224c0c): copies slices of a source buffer into a destination buffer
+         // via a 12-byte-stride control buffer ({dst_idx, src_idx, end}). Running it as a translated
+@@ -15928,6 +16484,8 @@ void DispatchEncode(DispatchRec*& rp) {
+         wr.inst = dim_y;
+         wr.extra = dim_z;
+         wr.dispatch = true;
++        wr.b = indirect_addr;
++        if (!g_worklog_mem) g_worklog_mem = (const uint8_t*)S.ctx->mem_base;
+         wr.pgm = cs->info.pgm_hash;
+         wr.gm = cs->info.uses_guest_memory ? (ticket ? 2 : 1) : 0;
+         wr.ticket = ticket;
+@@ -16362,7 +16920,31 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
+         static const bool async_no_fence = getenv("PS4_GNM_ASYNC_NO_FENCE") != nullptr;
+         static const bool writeback_all = getenv("PS4_GNM_WRITEBACK_ALL") != nullptr;
+         const bool no_fence_wait = !async_no_fence && !g_gpu_fence_state.CanSkipPresentDrain();
++        // PS4_GNM_WRITEBACK_SMALL=<texels>: like WRITEBACK_ALL, but only for color targets of at
++        // most that many texels (luminance / exposure reductions that the game's CPU code reads
++        // back, e.g. Frostbite's auto exposure); cheap enough to leave on.
++        static const uint64_t writeback_small = getenv("PS4_GNM_WRITEBACK_SMALL") ? strtoull(getenv("PS4_GNM_WRITEBACK_SMALL"), nullptr, 0) : 0;
+         if ((wait_on_present || no_fence_wait) && !writeback_all) WaitAll();
++        if (writeback_small && !writeback_all) {
++            if (!(wait_on_present || no_fence_wait)) WaitAll();
++            TextureCache* tc = S.tex;
++            auto* written = &GpuWrittenSincePresent(); // a pointer: blocks copy captured C++ objects
++            if (!written->empty()) {
++                // every 600 presents: list what was copied back (debugging)
++                const bool log = S.present_idx % 600 == 0;
++                if (log) fprintf(stderr, "[gnm-wb] present %llu: %zu surfaces written\n", (unsigned long long)S.present_idx, written->size());
++                tc->ForEachGpuTexture(^(uint64_t a, int kind, id<MTLTexture> t) {
++                    if (!written->count(a)) return;
++                    const bool small = t.sampleCount == 1 && (uint64_t)t.width * t.height * t.depth <= writeback_small;
++                    const bool ok = kind == 1 && small && tc->WriteBackColorTarget(a);
++                    if (log && small)
++                        fprintf(stderr, "[gnm-wb]   0x%llx kind %d %lux%lux%lu fmt %lu -> %s\n", (unsigned long long)a, kind,
++                                (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.depth,
++                                (unsigned long)t.pixelFormat, ok ? "written back" : "not written back");
++                });
++            }
++            written->clear();
++        }
+         if (writeback_all) { // experiment: make every GPU surface CPU-visible
+             WaitAll();
+             TextureCache* tc = S.tex;
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
+index bacb1b1..cb602df 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
+@@ -16,7 +16,9 @@ namespace ps4gnm {
+ 
+ // shortcut: one fixed budget per invocation, far above what the shaders seen so far need; a title
+ // that legitimately loops longer needs PS4_GNM_LOOP_BUDGET (0: no budget).
+-constexpr uint32_t kShaderLoopBudget = 1u << 16;
++// NHL24 goal3: 1<<16 let PS 0xf1bc8000 (loop count from a garbage cb dword at goal celebrations) run
++// 1080p x 65536 steps = a 9 s GPU hang; 1024 keeps such a frame short. 0 via env = no budget.
++constexpr uint32_t kShaderLoopBudget = 1024;
+ 
+ // msl (as SPIRV-Cross writes it: braces on their own lines) with the budget added to every loop.
+ // log: also report an exhausted budget with os_log (compile with enableLogging). Loops with a
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
+index 3a41ebd..e2cac13 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
+@@ -291,6 +291,16 @@ static bool PendingLabelValue(uint64_t addr, int queue, uint32_t *out, int *ring
+     return true;
+ }
+ 
++// PS4_GFX_WAIT_TRACE: GPU writes of the 0xcafebabe marker NHL 24 (Frostbite) waits on.
++static void TraceMarkerWrite(const char *kind, uint64_t addr, uint32_t v) {
++    static int trace = -1;
++    if (trace < 0) trace = getenv("PS4_GFX_WAIT_TRACE") != NULL;
++    static std::atomic<uint64_t> n{0};
++    if (trace && v == 0xcafebabeu && n.fetch_add(1) < 200)
++        fprintf(stderr, "[gfx-mark] %s queue=%d ring=%d addr=0x%llx\n", kind, t_cp_queue, t_cp_ring,
++                (unsigned long long)addr);
++}
++
+ static void HandleEventWriteEop(GuestContext *ctx, const uint32_t *p, uint32_t payload_dw, uint32_t irq_id) {
+     if (payload_dw < 4) return;
+     const uint64_t addr = (uint64_t)p[1] | ((uint64_t)(p[2] & 0xFFFFu) << 32);
+@@ -298,6 +308,7 @@ static void HandleEventWriteEop(GuestContext *ctx, const uint32_t *p, uint32_t p
+     const uint32_t data_sel = (p[2] >> 29) & 0x7u;
+     const uint32_t data_lo = p[3];
+     const uint32_t data_hi = payload_dw >= 5 ? p[4] : 0;
++    TraceMarkerWrite("EOP", addr, data_lo);
+ 
+     // End of pipe: performed when all GPU work submitted before it has completed.
+     const int queue = CpQueue();
+@@ -330,6 +341,7 @@ static void HandleReleaseMem(GuestContext *ctx, const uint32_t *p, uint32_t payl
+     const uint64_t addr = (uint64_t)p[2] | ((uint64_t)p[3] << 32);
+     const uint32_t data_lo = p[4];
+     const uint32_t data_hi = payload_dw >= 6 ? p[5] : 0;
++    TraceMarkerWrite("RELEASE_MEM", addr, data_lo);
+ 
+     const int queue = CpQueue();
+     NoteGpuFenceData(ctx, addr, data_sel);
+@@ -359,6 +371,7 @@ static void HandleEventWriteEos(GuestContext *ctx, const uint32_t *p, uint32_t p
+     if (command == 2) {
+         const uint32_t lo = p[3];
+         const uint32_t hi = payload_dw >= 5 ? p[4] : 0;
++        TraceMarkerWrite("EOS", addr, lo);
+         const uint32_t sel = payload_dw >= 5 ? kDataSel64 : kDataSel32;
+         const int queue = CpQueue();
+         NoteGpuFenceData(ctx, addr, sel);
+@@ -406,6 +419,7 @@ static void HandleWriteData(GuestContext *ctx, const uint32_t *p, uint32_t paylo
+     }
+     const uint64_t dst_addr = (uint64_t)p[1] | ((uint64_t)p[2] << 32);
+     const uint32_t ndw = payload_dw - 3;
++    if (ndw) TraceMarkerWrite("WRITE_DATA", dst_addr, p[3]);
+     if (ndw == 0) return;
+     // A label (EOP / RELEASE_MEM / EOS) of this queue that is still pending writes its value when the
+     // GPU work before it completes. A WRITE_DATA that follows it in the ring (the guest signals a
+@@ -668,6 +682,19 @@ static void HandleDmaData(GuestContext *ctx, const uint32_t *p, uint32_t payload
+ static int g_gnm_stats = -1;
+ static std::atomic<uint64_t> g_gnm_hist[256];
+ 
++// Predication diagnostics (NHL 24 GPU hang): the runtime ignores SET_PREDICATION (0x20) and the
++// type-3 header's predicate bit; log the first ones seen so a run shows whether a game uses them.
++static void NotePredication(const char *queue, uint32_t header, const uint32_t *payload, uint32_t payload_dw) {
++    const uint32_t opcode = (header >> 8) & 0xFF;
++    if (opcode != 0x20 && !(header & 1)) return;
++    static std::atomic<int> n{0};
++    const int k = n.fetch_add(1, std::memory_order_relaxed);
++    if (k < 20 || (k & (k - 1)) == 0)
++        fprintf(stderr, "[ps4-gnm] predication #%d (%s): op 0x%02x pred-bit %u payload %08x %08x %08x\n", k + 1, queue,
++                opcode, header & 1, payload_dw > 0 ? payload[0] : 0, payload_dw > 1 ? payload[1] : 0,
++                payload_dw > 2 ? payload[2] : 0);
++}
++
+ static void EnsureRegDefaults() {
+     static std::once_flag s_regs_init;
+     std::call_once(s_regs_init, []() {
+@@ -766,6 +793,10 @@ static void DumpShadersForDraw(GuestContext *ctx, const char *draw, bool compute
+     bool Done() const { return stack.empty(); }
+ };
+ 
++// A type-3 NOP whose count field is 0x3FFF (0xffff1000, Mesa's PKT3_NOP_PAD) is a one-dword
++// filler: the CP skips just the header. Frostbite pads compute rings with it before each IB.
++static inline bool IsNopPad(uint32_t header) { return header == 0xffff1000u; }
++
+ static std::atomic<bool> s_logged_ce{false};
+ 
+ // Runs the CE until it blocks on WAIT_ON_DE_COUNTER_DIFF (unless `force`) or finishes.
+@@ -779,7 +810,7 @@ static bool RunCe(GuestContext *ctx, CeState &ce, bool force) {
+             continue;
+         }
+         const uint32_t header = f.words[f.pc];
+-        if ((header >> 30) != 3) {
++        if ((header >> 30) != 3 || IsNopPad(header)) {
+             f.pc++;
+             continue;
+         }
+@@ -960,6 +991,7 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
+             if (pc + 4 <= dcb_dw) {
+                 const uint64_t addr = (uint64_t)dcb_words[pc + 1] | ((uint64_t)dcb_words[pc + 2] << 32);
+                 const uint32_t val = dcb_words[pc + 3];
++                TraceMarkerWrite("ABCDEF", addr, val);
+                 WriteFenceData(ctx, addr, kDataSel32, val, 0);
+             }
+             if (is_eop) {
+@@ -971,6 +1003,10 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
+         }
+         uint32_t type = (header >> 30) & 0x3;
+ 
++        if (IsNopPad(header)) {
++            st.frames.back().pc = pc + 1;
++            continue;
++        }
+         if (type == 3) {
+             uint32_t opcode = (header >> 8) & 0xFF;
+             uint32_t payload_dw = ((header >> 16) & 0x3FFF) + 1;
+@@ -982,6 +1018,22 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
+ 
+             // PS4_GNM_STATS=1: histogram of type-3 opcodes, printed every 600 submits.
+             if (g_gnm_stats) g_gnm_hist[opcode]++;
++            NotePredication("gfx", header, payload, payload_dw);
++            {
++                static int s_tr = -1, s_n = 0;
++                if (s_tr < 0) { const char *e = getenv("PS4_GFX_WAIT_TRACE"); s_tr = (e && *e && *e != '0'); }
++                if (s_tr && s_n < 300) {
++                    for (uint32_t i = 0; i < payload_dw && i < 16; i++) {
++                        if (payload[i] == 0xcafebabeu) {
++                            s_n++;
++                            fprintf(stderr, "[gfx-cafe] depth=%d pc=%u op=0x%02x n=%u:", depth, pc, opcode, payload_dw);
++                            for (uint32_t k = 0; k < payload_dw && k < 8; k++) fprintf(stderr, " %08x", payload[k]);
++                            fprintf(stderr, "\n");
++                            break;
++                        }
++                    }
++                }
++            }
+ 
+             switch (opcode) {
+             case PM4_OP_SET_CONFIG_REG: ApplySetReg(0x2000, payload, payload_dw); break;
+@@ -1269,7 +1321,7 @@ explicit QueueScope(int ring) {
+             pk.step = header ? (((header >> 16) & 0x3FFF) + 2) : 1;
+             return;
+         }
+-        if (type != 3) {
++        if (type != 3 || IsNopPad(header)) {
+             pk.step = 1;
+             return;
+         }
+@@ -1278,6 +1330,18 @@ explicit QueueScope(int ring) {
+         if (f.pc + 1 + payload_dw > f.dw) return; // truncated: step 0 drops the rest
+         const uint32_t *payload = &f.words[f.pc + 1];
+         pk.step = 1 + payload_dw;
++        NotePredication("compute", header, payload, payload_dw);
++        {
++            static int s_trace = -1;
++            static std::atomic<int> s_n{0};
++            if (s_trace < 0) { const char *e = getenv("PS4_GFX_WAIT_TRACE"); s_trace = (e && *e && *e != '0'); }
++            if (s_trace && s_n.fetch_add(1) < 3000) {
++                fprintf(stderr, "[cq-pkt] slot=%u depth=%d pc=%u op=0x%02x n=%u p0=%08x p1=%08x p2=%08x p3=%08x p4=%08x\n",
++                        slot, depth, f.pc, opcode, payload_dw, payload_dw > 0 ? payload[0] : 0,
++                        payload_dw > 1 ? payload[1] : 0, payload_dw > 2 ? payload[2] : 0,
++                        payload_dw > 3 ? payload[3] : 0, payload_dw > 4 ? payload[4] : 0);
++            }
++        }
+         switch (opcode) {
+         case PM4_OP_RELEASE_MEM:
+             if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueCompute);
+@@ -1520,6 +1584,40 @@ static void RunGfxQueue(bool force) {
+                 g_gfx.suspends++;
+                 const GfxStream::Frame &wf = g_gfx.cur.frames.back();
+                 g_gfx.flip_wait = ps4_videoout_is_flip_label(WaitPollAddress(&wf.words[wf.pc]));
++                {
++                    static int trace = -1;
++                    if (trace < 0) trace = getenv("PS4_GFX_WAIT_TRACE") != NULL;
++                    static uint64_t traced = 0;
++                    // the last waited addresses: report the ones written later (by the CPU or anything)
++                    static uint64_t recent_addr[32], recent_t[32];
++                    static uint32_t recent_ref[32];
++                    static unsigned recent_n = 0;
++                    if (trace && ctx) {
++                        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                        for (unsigned i = 0; i < 32; i++) {
++                            const uint64_t ra = recent_addr[i];
++                            if (!ra || ra + 4 > ctx->mem_size) continue;
++                            if (*(uint32_t *)(ctx->mem_base + ra) == recent_ref[i]) {
++                                fprintf(stderr, "[gfx-late] addr=0x%llx reached 0x%x %.1f ms after the wait began\n",
++                                        (unsigned long long)ra, recent_ref[i], (now - recent_t[i]) / 1e6);
++                                recent_addr[i] = 0;
++                            }
++                        }
++                        const uint32_t *w0 = &wf.words[wf.pc];
++                        const unsigned k = recent_n++ % 32;
++                        recent_addr[k] = WaitPollAddress(w0);
++                        recent_ref[k] = w0[4];
++                        recent_t[k] = now;
++                    }
++                    if (trace && traced++ < 200) {
++                        const uint32_t *w = &wf.words[wf.pc];
++                        const uint64_t a = WaitPollAddress(w);
++                        const uint32_t cur = (a && ctx && a + 4 <= ctx->mem_size) ? *(uint32_t *)(ctx->mem_base + a) : 0xdeadbeefu;
++                        fprintf(stderr, "[gfx-wait] #%llu ctl=0x%x addr=0x%llx ref=0x%x mask=0x%x cur=0x%x flip=%d\n",
++                                (unsigned long long)g_gfx.suspends, w[1], (unsigned long long)a, w[4], w[5], cur,
++                                (int)g_gfx.flip_wait);
++                    }
++                }
+                 // Stored for every new suspension: a resume after a release does not clear it.
+                 g_flip_wait_suspended.store(g_gfx.flip_wait, std::memory_order_release);
+                 if (g_gfx.flip_wait)
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
+index 6520b00..1adce73 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
+@@ -1193,6 +1193,11 @@ private:
+ };
+ #endif
+ 
++// NHL24 diag2: Metal aborts (failed assertion) on a texture view whose pixel size differs from
++// its texture's (RGBA16Uint -> RGBA8Unorm). False only for two known uncompressed color formats of
++// different sizes; logs the first refusals. Callers get nil instead of a view.
++bool GnmViewFormatOk(id<MTLTexture> t, MTLPixelFormat view_fmt);
++
+ } // namespace ps4gnm
+ 
+ #endif // PS4_GNM_RESOURCES_H
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
+index fcc3869..3d68d2f 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
+@@ -28,6 +28,7 @@
+ #include <algorithm>
+ 
+ namespace ps4gnm {
++void ps4gnm_watch_cb(id<MTLCommandBuffer> cb, const char* what); // ps4_gnm_backend_metal3.mm
+ 
+ namespace {
+ // The texture cache lock; time spent waiting for it goes to the long-frame breakdown (texlock).
+@@ -1986,7 +1987,7 @@ fragment float4 probe_fs(V v [[stage_in]], texture2d<float> t [[texture(0)]], sa
+         rp.colorAttachments[0].texture = rt;
+         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+-        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLCommandBuffer> cb = [q commandBuffer]; ps4gnm_watch_cb(cb, "side");
+         id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+         [re setRenderPipelineState:pso];
+         [re setFragmentTexture:tex atIndex:0];
+@@ -3449,7 +3450,7 @@ bool VisiblePrefixCovered(uint64_t bytes) {
+ 
+ void TextureCache::DrainQueueLocked() {
+     if (!queue_) return;
+-    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++    id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+     [cb commit];
+     [cb waitUntilCompleted];
+ }
+@@ -3661,7 +3662,7 @@ static uint64_t HashGuestPage(const uint8_t* p, uint64_t n) {
+         if (!queue_) return false;
+         priv_stg = [device_ newBufferWithBytes:upload length:upload_size options:MTLResourceStorageModeShared];
+         if (!priv_stg) return false;
+-        priv_cb = [queue_ commandBuffer];
++        priv_cb = [queue_ commandBuffer]; ps4gnm_watch_cb(priv_cb, "side");
+         priv_bl = [priv_cb blitCommandEncoder];
+         if (!priv_bl) return false;
+     }
+@@ -3818,6 +3819,51 @@ static uint32_t MaxMips(uint32_t w, uint32_t h, uint32_t d) {
+     return false;
+ }
+ 
++// Bits per pixel of uncompressed color formats; 0 = other (compressed, depth, packed video...).
++static uint32_t ColorFormatBits(MTLPixelFormat f) {
++    switch (f) {
++    case MTLPixelFormatA8Unorm: case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Unorm_sRGB:
++    case MTLPixelFormatR8Snorm: case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint:
++        return 8;
++    case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Snorm: case MTLPixelFormatR16Uint:
++    case MTLPixelFormatR16Sint: case MTLPixelFormatR16Float: case MTLPixelFormatRG8Unorm:
++    case MTLPixelFormatRG8Unorm_sRGB: case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG8Uint:
++    case MTLPixelFormatRG8Sint: case MTLPixelFormatB5G6R5Unorm: case MTLPixelFormatA1BGR5Unorm:
++    case MTLPixelFormatABGR4Unorm: case MTLPixelFormatBGR5A1Unorm:
++        return 16;
++    case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: case MTLPixelFormatR32Float:
++    case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm: case MTLPixelFormatRG16Uint:
++    case MTLPixelFormatRG16Sint: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA8Unorm:
++    case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatRGBA8Snorm: case MTLPixelFormatRGBA8Uint:
++    case MTLPixelFormatRGBA8Sint: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
++    case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRG11B10Float:
++    case MTLPixelFormatRGB9E5Float: case MTLPixelFormatBGR10A2Unorm:
++        return 32;
++    case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float:
++    case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Uint:
++    case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float:
++        return 64;
++    case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Float:
++        return 128;
++    default:
++        return 0;
++    }
++}
++
++bool GnmViewFormatOk(id<MTLTexture> t, MTLPixelFormat view_fmt) {
++    if (!t) return false;
++    const MTLPixelFormat base = t.pixelFormat;
++    if (base == view_fmt) return true;
++    const uint32_t a = ColorFormatBits(base), b = ColorFormatBits(view_fmt);
++    if (!a || !b || a == b) return true; // unknown pairs: unchanged behaviour
++    static std::atomic<uint32_t> refused{0};
++    const uint32_t n = ++refused;
++    if (n <= 20 || (n & (n - 1)) == 0)
++        fprintf(stderr, "[gnm-view] refused texture view #%u: format %u (%u bits) as %u (%u bits), %lux%lu\n", n,
++                (unsigned)base, a, (unsigned)view_fmt, b, (unsigned long)t.width, (unsigned long)t.height);
++    return false;
++}
++
+ static MTLPixelFormat SrgbTwinFormat(MTLPixelFormat f) {
+     switch (f) {
+     case MTLPixelFormatR8Unorm: return MTLPixelFormatR8Unorm_sRGB;
+@@ -3874,7 +3920,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     if (copy_hook_.preserve) {
+         copy_hook_.preserve(copy_hook_.ctx, e->tex, t, sz);
+     } else if (queue_) {
+-        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++        id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+         [bl copyFromTexture:e->tex toTexture:t];
+         [bl endEncoding];
+@@ -3972,13 +4018,13 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     });
+     if (!v || v->write_order <= e->write_order) return;
+     id<MTLTexture> src = v->tex;
+-    if (src.pixelFormat != e->tex.pixelFormat) src = [src newTextureViewWithPixelFormat:e->tex.pixelFormat];
++    if (src.pixelFormat != e->tex.pixelFormat) src = !GnmViewFormatOk(src, (MTLPixelFormat)(e->tex.pixelFormat)) ? nil : [src newTextureViewWithPixelFormat:e->tex.pixelFormat];
+     if (!src) return;
+     const uint32_t layers = (uint32_t)std::min<NSUInteger>(src.depth, e->tex.arrayLength);
+     if (copy_hook_.volume_to_layers) {
+         copy_hook_.volume_to_layers(copy_hook_.ctx, src, e->tex, layers);
+     } else {
+-        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++        id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+         for (uint32_t z = 0; z < layers; ++z)
+             [bl copyFromTexture:src
+@@ -4008,7 +4054,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     id<MTLTexture> volume = GetStorageTexture(img);
+     if (!volume || volume.textureType != MTLTextureType3D) return;
+     TimedLock lk(mutex_);
+-    if (volume.pixelFormat != layers.pixelFormat) layers = [layers newTextureViewWithPixelFormat:volume.pixelFormat];
++    if (volume.pixelFormat != layers.pixelFormat) layers = !GnmViewFormatOk(layers, (MTLPixelFormat)(volume.pixelFormat)) ? nil : [layers newTextureViewWithPixelFormat:volume.pixelFormat];
+     if (layers) CopyLayersToVolumeLocked(layers, volume);
+ }
+ 
+@@ -4017,7 +4063,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+         copy_hook_.layers_to_volume(copy_hook_.ctx, layers, volume);
+         return;
+     }
+-    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++    id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+     for (uint32_t z = 0; z < volume.depth; ++z)
+         [bl copyFromTexture:layers
+@@ -4100,7 +4146,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+                              ((uint32_t)img.view_swizzle.a << 28);
+         if (!e->volume_view || e->volume_key != key) {
+             RetireLocked(e->volume_view);
+-            e->volume_view = [e->volume newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
++            e->volume_view = !GnmViewFormatOk(e->volume, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [e->volume newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
+                                                           textureType:MTLTextureType3D
+                                                                levels:NSMakeRange(0, 1)
+                                                                slices:NSMakeRange(0, 1)
+@@ -4203,7 +4249,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+                     UpgradeEntryUsageLocked(e, MTLTextureUsagePixelFormatView);
+                 }
+                 ReleaseTextureLocked(AliasCopy(e)); // a copy this view replaces
+-                e->alias = [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
++                e->alias = !GnmViewFormatOk(e->tex, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
+                                                      textureType:(MTLTextureType)img.mtl_texture_type
+                                                           levels:NSMakeRange(0, alias_levels)
+                                                           slices:NSMakeRange(first_slice, alias_slices)
+@@ -4229,7 +4275,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+             if (copy_hook_.copy) {
+                 copy_hook_.copy(copy_hook_.ctx, e->tex, copy, sz);
+             } else {
+-                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++                id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+                 id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                 [bl copyFromTexture:e->tex
+                         sourceSlice:0
+@@ -4248,7 +4294,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+                 if (copy_hook_.copy) {
+                     copy_hook_.copy(copy_hook_.ctx, prefix->tex, copy, psz);
+                 } else {
+-                    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++                    id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+                     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                     [bl copyFromTexture:prefix->tex
+                             sourceSlice:0
+@@ -4267,7 +4313,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+             e->alias_prefix = prefix_tex;
+             e->alias_prefix_generation = prefix ? prefix->generation : ~0ull;
+             ReleaseTextureLocked(AliasCopy(e)); // the copy this one replaces
+-            e->alias = [copy newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
++            e->alias = !GnmViewFormatOk(copy, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [copy newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
+                                                textureType:MTLTextureType2D
+                                                     levels:NSMakeRange(0, 1)
+                                                     slices:NSMakeRange(0, 1)
+@@ -4482,7 +4528,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+             id<MTLTexture> attachment = e->tex;
+             if (twin) {
+                 if (!e->color_twin)
+-                    e->color_twin = [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)cb.mtl_format];
++                    e->color_twin = !GnmViewFormatOk(e->tex, (MTLPixelFormat)((MTLPixelFormat)cb.mtl_format)) ? nil : [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)cb.mtl_format];
+                 if (!e->color_twin) return nil;
+                 attachment = e->color_twin;
+             }
+@@ -5135,7 +5181,7 @@ bool RawBlit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> tex, id<MT
+     const bool cube = tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray;
+     const bool is3d = tex.textureType == MTLTextureType3D;
+     const NSUInteger slices = tex.arrayLength * (cube ? 6 : 1);
+-    id<MTLCommandBuffer> cb = [q commandBuffer];
++    id<MTLCommandBuffer> cb = [q commandBuffer]; ps4gnm_watch_cb(cb, "side");
+     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+     NSUInteger off = 0;
+     const bool ds = fmt == kDepth32Float_Stencil8;
+@@ -5429,7 +5475,7 @@ bool SmallTargetTexelsAt(const ColorTarget& c, uint32_t width, uint32_t height,
+         const uint32_t storage_key = img.pixel.mtl_format ^ (0x80000000u) ^ ((uint32_t)e->tex.textureType << 12) ^
+                                      (uint32_t)e->tex.arrayLength;
+         if (!e->alias || e->alias_key != storage_key) {
+-            id<MTLTexture> v = [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format];
++            id<MTLTexture> v = !GnmViewFormatOk(e->tex, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format];
+             if (v) {
+                 ReleaseTextureLocked(AliasCopy(e));
+                 e->alias = v;
+@@ -5515,7 +5561,7 @@ static bool ReadTextureBytes(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTex
+         return true;
+     }
+     id<MTLBuffer> buf = [dev newBufferWithLength:out->size() options:MTLResourceStorageModeShared];
+-    id<MTLCommandBuffer> cb = [q commandBuffer];
++    id<MTLCommandBuffer> cb = [q commandBuffer]; ps4gnm_watch_cb(cb, "side");
+     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+     [bl copyFromTexture:tex
+                      sourceSlice:slice
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
+index a2febd1..946600d 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
+@@ -14,7 +14,14 @@
+         if (pixel_format == 0x80000000u) lin = MTLPixelFormatBGRA8Unorm;
+         else if (pixel_format == 0x80002200u) lin = MTLPixelFormatRGBA8Unorm;
+     }
+-    const bool swap_rb = f == MTLPixelFormatRGB10A2Unorm && (pixel_format & 0xFF000000u) == 0x88000000u;
++    // The target holds the display buffer's bytes in memory order; VideoOut's pixel format says
++    // which byte is red. A8R8G8B8 (0x80000000) is B,G,R,A in memory, A8B8G8R8 (0x80002200) is
++    // R,G,B,A: an RGBA8 target shown as A8R8G8B8 (NHL 19), or a BGRA8 target shown as A8B8G8R8,
++    // needs red and blue swapped, as the 10-bit ARGB formats do.
++    const bool rgba8 = f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatRGBA8Unorm_sRGB;
++    const bool bgra8 = f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB;
++    const bool swap_rb = (f == MTLPixelFormatRGB10A2Unorm && (pixel_format & 0xFF000000u) == 0x88000000u) ||
++                         (rgba8 && pixel_format == 0x80000000u) || (bgra8 && pixel_format == 0x80002200u);
+     if (swap_rb) {
+         const MTLTextureSwizzleChannels sw = MTLTextureSwizzleChannelsMake(
+             MTLTextureSwizzleBlue, MTLTextureSwizzleGreen, MTLTextureSwizzleRed, MTLTextureSwizzleAlpha);
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c b/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c
+index 811db3d..ea01e6f 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c
+@@ -10,6 +10,7 @@
+ #include "ps4_gnm_metal.h"
+ #include "ps4_equeue.h"
+ #include <stdio.h>
++#include <stdatomic.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <pthread.h>
+@@ -719,6 +720,19 @@ static int gnm_process_ring_span(GuestContext *ctx, GnmComputeQueue *q, uint32_t
+     uint64_t addr = q->ring_base_addr + (uint64_t)from_dw * 4u;
+     if (addr == 0 || addr >= ctx->mem_size || (uint64_t)size_dw * 4u > ctx->mem_size - addr) return 0;
+     const uint32_t *words = (const uint32_t *)(ctx->mem_base + addr);
++    {
++        static int s_dumps = 0;
++        const char *e = getenv("PS4_GFX_WAIT_TRACE");
++        if (e && *e && *e != '0' && s_dumps < 2 && size_dw >= 300 && size_dw <= 310) {
++            s_dumps++;
++            fprintf(stderr, "[cq-dump] from=%u size=%u\n", from_dw, size_dw);
++            for (uint32_t i = 0; i < size_dw; i += 8) {
++                fprintf(stderr, "[cq-dump] %4u:", i);
++                for (uint32_t j = i; j < i + 8 && j < size_dw; j++) fprintf(stderr, " %08x", words[j]);
++                fprintf(stderr, "\n");
++            }
++        }
++    }
+     return ps4_gnm_metal_process_compute_packets(ctx, words, size_dw, q->pipe_id, (uint32_t)(q - g_compute_queues), q->read_ptr, q->ring_size_dw, from_dw);
+ }
+ 
+@@ -735,6 +749,24 @@ void ps4_gnm_dingdong(GuestContext *ctx, uint32_t gnm_vqid, uint32_t next_offs_d
+ 
+     pthread_mutex_lock(&g_gnm_compute_mutex);
+     GnmComputeQueue *q = &g_compute_queues[gnm_vqid - 1];
++    {
++        static int s_trace = -1, s_n = 0;
++        if (s_trace < 0) { const char *e = getenv("PS4_GFX_WAIT_TRACE"); s_trace = (e && *e && *e != '0'); }
++        if (s_trace && s_n == 6 && q->in_use && q->ring_base_addr) {
++            const uint32_t *rw = (const uint32_t *)(ctx->mem_base + q->ring_base_addr);
++            fprintf(stderr, "[cq-redump] ring words 0..300 at dingdong #6\n");
++            for (uint32_t i = 0; i < 300; i += 8) {
++                fprintf(stderr, "[cq-redump] %4u:", i);
++                for (uint32_t j = i; j < i + 8; j++) fprintf(stderr, " %08x", rw[j]);
++                fprintf(stderr, "\n");
++            }
++        }
++        if (s_trace && s_n < 400) {
++            s_n++;
++            fprintf(stderr, "[cq-ding] vqid=%u in_use=%d ring=%u offs %u -> %u\n", gnm_vqid, (int)q->in_use,
++                    q->ring_size_dw, q->next_offs_dw, next_offs_dw);
++        }
++    }
+     if (!q->in_use || q->ring_size_dw == 0) {
+         pthread_mutex_unlock(&g_gnm_compute_mutex);
+         return;
+@@ -960,6 +992,20 @@ void ps4_gnm_signal_interrupt(uint32_t irq_id) {
+         }
+     }
+     pthread_mutex_unlock(&g_gnm_eq_mutex);
++    {
++        // PS4_EQ_TRACE=1: interrupts nobody is registered for (lost), and a running count
++        static int tr = -1;
++        if (tr < 0) { const char *e = getenv("PS4_EQ_TRACE"); tr = (e && e[0] && e[0] != '0') ? 1 : 0; }
++        if (tr) {
++            static _Atomic unsigned long long total;
++            static _Atomic int lost_logged;
++            const unsigned long long t = atomic_fetch_add(&total, 1) + 1;
++            if (n == 0 && atomic_fetch_add(&lost_logged, 1) < 16)
++                fprintf(stderr, "[eq-trace] GPU interrupt 0x%x raised with no equeue registered (lost)\n", irq_id);
++            if ((t & (t - 1)) == 0 && t >= 1024)
++                fprintf(stderr, "[eq-trace] GPU interrupts raised: %llu (last 0x%x, %d queue(s))\n", t, irq_id, n);
++        }
++    }
+ 
+     for (int i = 0; i < n; i++) {
+         // Event data is the event type (sceGnmGetEqEventType), as shadPS4's interrupt handler.
+diff --git a/pkg/runtime/modules/libScePad/ps4_pad.m b/pkg/runtime/modules/libScePad/ps4_pad.m
+index 12ccf1f..947bbc3 100644
+--- a/pkg/runtime/modules/libScePad/ps4_pad.m
++++ b/pkg/runtime/modules/libScePad/ps4_pad.m
+@@ -12,6 +12,17 @@
+ #include <time.h>
+ 
+ #include "ps4_pad.h"
++
++// PS4_INPUT_TRACE=1: log pad calls (NHL 24 input investigation).
++static int pad_input_trace(void) {
++  static int v = -1;
++  if (v < 0) {
++    const char *e = getenv("PS4_INPUT_TRACE");
++    v = (e && e[0] && e[0] != '0') ? 1 : 0;
++  }
++  return v;
++}
++#define PTRACE(...) do { if (pad_input_trace()) fprintf(stderr, "[input-trace] " __VA_ARGS__); } while (0)
+ #include "ps4_pad_motion.h"
+ 
+ #define MAX_PAD_HANDLES 4
+@@ -1005,6 +1016,7 @@ void shim_scePadOpen(GuestContext *ctx) {
+   void *param = paramGuest ? (void *)(ctx->mem_base + paramGuest) : NULL;
+ 
+   int32_t ret = scePadOpen(userId, type, index, param);
++  PTRACE("scePadOpen(user %d, type %d, index %d) -> %d\n", userId, type, index, ret);
+   ctx->rax = (uint64_t)(int64_t)ret;
+   SHIM_RETURN();
+ }
+@@ -1023,6 +1035,18 @@ void shim_scePadReadState(GuestContext *ctx) {
+       dataGuest ? (OrbisPadData *)(ctx->mem_base + dataGuest) : NULL;
+ 
+   int32_t ret = scePadReadState(handle, data);
++  if (pad_input_trace()) {
++    static uint64_t calls;
++    static uint32_t last_buttons = 0xffffffffu;
++    calls++;
++    if (ret != 0 || !data) {
++      if (calls < 20) PTRACE("scePadReadState(h %d) -> %d\n", handle, ret);
++    } else if (calls == 1 || data->buttons != last_buttons) {
++      PTRACE("scePadReadState(h %d) #%llu buttons 0x%08x connected %u\n", handle,
++             (unsigned long long)calls, data->buttons, data->connected);
++      last_buttons = data->buttons;
++    }
++  }
+   ctx->rax = (uint64_t)(int64_t)ret;
+   SHIM_RETURN();
+ }
+@@ -1035,6 +1059,18 @@ void shim_scePadRead(GuestContext *ctx) {
+       dataGuest ? (OrbisPadData *)(ctx->mem_base + dataGuest) : NULL;
+ 
+   int32_t ret = scePadRead(handle, data, count);
++  if (pad_input_trace()) {
++    static uint64_t calls;
++    static uint32_t last_buttons = 0xffffffffu;
++    calls++;
++    if (ret < 0 || !data) {
++      if (calls < 20) PTRACE("scePadRead(h %d, n %d) -> %d\n", handle, count, ret);
++    } else if (calls == 1 || data->buttons != last_buttons) {
++      PTRACE("scePadRead(h %d) #%llu -> %d buttons 0x%08x connected %u\n", handle,
++             (unsigned long long)calls, ret, data->buttons, data->connected);
++      last_buttons = data->buttons;
++    }
++  }
+   ctx->rax = (uint64_t)(int64_t)ret;
+   SHIM_RETURN();
+ }
+@@ -1056,7 +1092,9 @@ void shim_scePadGetHandle(GuestContext *ctx) {
+   int32_t userID = (int32_t)ctx->rdi;
+   int32_t type = (int32_t)ctx->rsi;
+   int32_t index = (int32_t)ctx->rdx;
+-  ctx->rax = (uint64_t)(int64_t)scePadGetHandle(userID, type, index);
++  const int32_t gh = scePadGetHandle(userID, type, index);
++  PTRACE("scePadGetHandle(user %d, type %d, index %d) -> %d\n", userID, type, index, gh);
++  ctx->rax = (uint64_t)(int64_t)gh;
+   SHIM_RETURN();
+ }
+ 
+@@ -1349,7 +1387,9 @@ void shim_scePadOpenExt(GuestContext *ctx) {
+     int32_t type = (int32_t)ctx->rsi;
+     int32_t index = (int32_t)ctx->rdx;
+     const void *param = ctx->rcx ? (const void *)(ctx->mem_base + ctx->rcx) : NULL;
+-    ctx->rax = (uint64_t)(int64_t)scePadOpenExt(userId, type, index, param);
++    const int32_t r = scePadOpenExt(userId, type, index, param);
++    PTRACE("scePadOpenExt(user %d, type %d, index %d) -> %d\n", userId, type, index, r);
++    ctx->rax = (uint64_t)(int64_t)r;
+     SHIM_RETURN();
+ }
+ void shim_scePadOutputReport(GuestContext *ctx) {
+diff --git a/pkg/runtime/modules/libSceSaveData/ps4_savedata.c b/pkg/runtime/modules/libSceSaveData/ps4_savedata.c
+index eccbc57..1154225 100644
+--- a/pkg/runtime/modules/libSceSaveData/ps4_savedata.c
++++ b/pkg/runtime/modules/libSceSaveData/ps4_savedata.c
+@@ -372,6 +372,42 @@ static bool sd_load_param(const char *dir_path, SdParam *out) {
+     return got == sizeof(*out);
+ }
+ 
++// The size a save was created with (SAVEDATA_BLOCKS in its sce_sys/param.sfo, a 64-bit value written by
++// sd_write_sfo), or 0 if unknown. A real PS4 reports this size for an existing save. Reporting the
++// 1 GiB maximum instead made NHL 24 believe its 18 MiB profile save used 1 GiB, so it refused to
++// create a Franchise save ("not enough system storage").
++static uint64_t sd_load_blocks(const char *dir_path) {
++    char sfo_path[1200];
++    snprintf(sfo_path, sizeof(sfo_path), "%s/%s", dir_path, SD_PARAM_SFO);
++    FILE *f = fopen(sfo_path, "rb");
++    if (!f) return 0;
++    uint8_t buf[8192];
++    size_t n = fread(buf, 1, sizeof(buf), f);
++    fclose(f);
++    if (n < 20 || memcmp(buf, "\0PSF", 4) != 0) return 0;
++    uint32_t kt, dt, cnt;
++    memcpy(&kt, buf + 8, 4);
++    memcpy(&dt, buf + 12, 4);
++    memcpy(&cnt, buf + 16, 4);
++    for (uint32_t i = 0; i < cnt && i < 256; i++) {
++        size_t e = 20 + 16 * (size_t)i;
++        if (e + 16 > n) break;
++        uint16_t ko;
++        uint32_t len, off;
++        memcpy(&ko, buf + e, 2);
++        memcpy(&len, buf + e + 4, 4);
++        memcpy(&off, buf + e + 12, 4);
++        size_t k = (size_t)kt + ko;
++        if (k >= n || strncmp((const char *)buf + k, "SAVEDATA_BLOCKS", n - k) != 0) continue;
++        size_t v = (size_t)dt + off;
++        if (len < 8 || v + 8 > n) return 0;
++        uint64_t blocks;
++        memcpy(&blocks, buf + v, 8);
++        return (blocks >= SD_BLOCKS_MIN && blocks <= SD_BLOCKS_MAX) ? blocks : 0;
++    }
++    return 0;
++}
++
+ static int sd_store_param(const char *dir_path, const SdParam *param, const char *dir_name, uint64_t blocks) {
+     char sys_path[1200];
+     snprintf(sys_path, sizeof(sys_path), "%s/sce_sys", dir_path);
+@@ -597,7 +633,9 @@ static int32_t sd_mount_internal(GuestContext *ctx, int32_t userId, const char *
+     memset(slot, 0, sizeof(*slot));
+     slot->active = true;
+     slot->user_id = userId;
+-    slot->blocks = (blocks >= SD_BLOCKS_MIN && blocks <= SD_BLOCKS_MAX) ? blocks : SD_DEFAULT_BLOCKS;
++    uint64_t stored_blocks = exists ? sd_load_blocks(host_path) : 0;
++    slot->blocks = stored_blocks ? stored_blocks
++                 : (blocks >= SD_BLOCKS_MIN && blocks <= SD_BLOCKS_MAX) ? blocks : SD_DEFAULT_BLOCKS;
+     slot->read_only = is_ro;
+     snprintf(slot->dir_name, sizeof(slot->dir_name), "%s", dir_name);
+     snprintf(slot->mount_point, sizeof(slot->mount_point), "/savedata%d", slot_idx);
+@@ -923,6 +961,7 @@ typedef struct SdSearchEntry {
+     char name[SD_DIRNAME_SIZE];
+     SdParam param;
+     uint64_t used_blocks;
++    uint64_t blocks;      // the size the save was created with
+ } SdSearchEntry;
+ 
+ static uint32_t g_sd_sort_key;
+@@ -1004,6 +1043,8 @@ int32_t sceSaveDataDirNameSearch(GuestContext *ctx, const SdDirNameSearchCond *c
+                 e->param.mtime = (int64_t)st.st_mtime;
+             }
+             e->used_blocks = sd_dir_used_blocks(path);
++            e->blocks = sd_load_blocks(path);
++            if (!e->blocks) e->blocks = SD_DEFAULT_BLOCKS;
+         }
+         closedir(d);
+     }
+@@ -1029,18 +1070,22 @@ int32_t sceSaveDataDirNameSearch(GuestContext *ctx, const SdDirNameSearchCond *c
+             if (params) params[i] = entries[i].param;
+             if (infos) {
+                 memset(&infos[i], 0, sizeof(infos[i]));
+-                infos[i].blocks = SD_DEFAULT_BLOCKS;
+-                infos[i].freeBlocks = entries[i].used_blocks < SD_DEFAULT_BLOCKS
+-                                          ? SD_DEFAULT_BLOCKS - entries[i].used_blocks : 0;
++                infos[i].blocks = entries[i].blocks;
++                infos[i].freeBlocks = entries[i].used_blocks < entries[i].blocks
++                                          ? entries[i].blocks - entries[i].used_blocks : 0;
+             }
+         }
+     }
+     result->setNum = set;
+     pthread_mutex_unlock(&g_savedata_mutex);
+-    free(entries);
+ 
+     fprintf(stderr, "[ps4-savedata] DirNameSearch: user=%d pattern='%s' -> %zu hit(s)\n",
+             cond->userId, pattern, count);
++    for (size_t i = 0; i < count; i++) {
++        fprintf(stderr, "[ps4-savedata]   '%s': %llu blocks, %llu used\n", entries[i].name,
++                (unsigned long long)entries[i].blocks, (unsigned long long)entries[i].used_blocks);
++    }
++    free(entries);
+     return 0;
+ }
+ 
+diff --git a/pkg/runtime/modules/libSceUserService/ps4_user_service.c b/pkg/runtime/modules/libSceUserService/ps4_user_service.c
+index f7ad608..047e41d 100644
+--- a/pkg/runtime/modules/libSceUserService/ps4_user_service.c
++++ b/pkg/runtime/modules/libSceUserService/ps4_user_service.c
+@@ -35,6 +35,17 @@ static size_t g_events_head, g_events_len, g_events_cap;
+ static EventCallback *g_callbacks;
+ static size_t g_callbacks_len, g_callbacks_cap;
+ 
++// PS4_INPUT_TRACE=1: log user-service calls (NHL 24 input investigation).
++static int input_trace(void) {
++    static int v = -1;
++    if (v < 0) {
++        const char *e = getenv("PS4_INPUT_TRACE");
++        v = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
++    return v;
++}
++#define UTRACE(...) do { if (input_trace()) fprintf(stderr, "[input-trace] " __VA_ARGS__); } while (0)
++
+ static void *guest_ptr(const GuestContext *ctx, uint64_t addr) {
+     return addr ? (void *)(ctx->mem_base + addr) : NULL;
+ }
+@@ -247,24 +258,53 @@ void shim_sceUserServiceInitialize(GuestContext *ctx) {
+     SHIM_RETURN();
+ }
+ 
++void shim_sceUserServiceInitialize2(GuestContext *ctx) {
++    // Same effect as Initialize: queue the boot login of the initial user.
++    const int32_t r = sceUserServiceInitialize(NULL);
++    UTRACE("sceUserServiceInitialize2(threadPrio=%d, affinity=0x%llx) -> %d\n", (int32_t)ctx->rdi,
++           (unsigned long long)ctx->rsi, r);
++    ctx->rax = (uint64_t)(int64_t)r;
++    SHIM_RETURN();
++}
++
+ void shim_sceUserServiceGetInitialUser(GuestContext *ctx) {
+-    ctx->rax = (uint64_t)(int64_t)sceUserServiceGetInitialUser(guest_ptr(ctx, ctx->rdi));
++    int32_t *out = guest_ptr(ctx, ctx->rdi);
++    const int32_t r = sceUserServiceGetInitialUser(out);
++    UTRACE("sceUserServiceGetInitialUser -> %d user %d\n", r, out ? *out : -1);
++    ctx->rax = (uint64_t)(int64_t)r;
+     SHIM_RETURN();
+ }
+ 
+ void shim_sceUserServiceGetLoginUserIdList(GuestContext *ctx) {
+-    ctx->rax = (uint64_t)(int64_t)sceUserServiceGetLoginUserIdList(guest_ptr(ctx, ctx->rdi));
++    OrbisUserServiceLoginUserIdList *list = guest_ptr(ctx, ctx->rdi);
++    const int32_t r = sceUserServiceGetLoginUserIdList(list);
++    if (list) {
++        UTRACE("sceUserServiceGetLoginUserIdList -> %d [%d %d %d %d]\n", r, list->userId[0],
++               list->userId[1], list->userId[2], list->userId[3]);
++    }
++    ctx->rax = (uint64_t)(int64_t)r;
+     SHIM_RETURN();
+ }
+ 
+ void shim_sceUserServiceGetUserName(GuestContext *ctx) {
++    UTRACE("sceUserServiceGetUserName(user %d)\n", (int32_t)ctx->rdi);
+     ctx->rax = (uint64_t)(int64_t)sceUserServiceGetUserName((int32_t)ctx->rdi, guest_ptr(ctx, ctx->rsi),
+                                                             (size_t)ctx->rdx);
+     SHIM_RETURN();
+ }
+ 
+ void shim_sceUserServiceGetEvent(GuestContext *ctx) {
+-    ctx->rax = (uint64_t)(int64_t)sceUserServiceGetEvent(guest_ptr(ctx, ctx->rdi));
++    OrbisUserServiceEvent *ev = guest_ptr(ctx, ctx->rdi);
++    const int32_t r = sceUserServiceGetEvent(ev);
++    if (r == 0 && ev) {
++        UTRACE("sceUserServiceGetEvent -> type %d user %d\n", ev->eventType, ev->userId);
++    } else {
++        static int no_event_logged;
++        if (!no_event_logged++) {
++            UTRACE("sceUserServiceGetEvent -> 0x%x (first empty poll)\n", (uint32_t)r);
++        }
++    }
++    ctx->rax = (uint64_t)(int64_t)r;
+     SHIM_RETURN();
+ }
+ 
+@@ -274,6 +314,7 @@ void shim_sceUserServiceGetUserColor(GuestContext *ctx) {
+ }
+ 
+ void shim_sceUserServiceRegisterEventCallback(GuestContext *ctx) {
++    UTRACE("sceUserServiceRegisterEventCallback(func=0x%llx)\n", (unsigned long long)ctx->rdi);
+     ctx->rax = (uint64_t)(int64_t)sceUserServiceRegisterEventCallback(ctx->rdi, ctx->rsi);
+     SHIM_RETURN();
+ }
+diff --git a/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c b/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c
+index 1c6e77a..d63a979 100644
+--- a/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c
++++ b/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c
+@@ -215,7 +215,7 @@ PS4_HLE_STUB(sceUserServiceGetVolumeForController)
+ PS4_HLE_STUB(sceUserServiceGetVolumeForGenericUSB)
+ PS4_HLE_STUB(sceUserServiceGetVolumeForMorpheusSidetone)
+ PS4_HLE_STUB(sceUserServiceGetVolumeForSidetone)
+-PS4_HLE_STUB(sceUserServiceInitialize2)
++// sceUserServiceInitialize2: implemented in ps4_user_service.c (NHL 24 calls it instead of Initialize)
+ PS4_HLE_STUB(sceUserServiceIsGuestUser)
+ PS4_HLE_STUB(sceUserServiceIsKratosPrimaryUser)
+ PS4_HLE_STUB(sceUserServiceIsKratosUser)
+diff --git a/pkg/runtime/modules/libkernel/ps4_kernel_sys.c b/pkg/runtime/modules/libkernel/ps4_kernel_sys.c
+index 8dd3ea9..b0afcfa 100644
+--- a/pkg/runtime/modules/libkernel/ps4_kernel_sys.c
++++ b/pkg/runtime/modules/libkernel/ps4_kernel_sys.c
+@@ -606,6 +606,16 @@ void shim_getargv(GuestContext *ctx) {
+     SHIM_RETURN();
+ }
+ 
++// int getargc(void): the argc that getargv's array holds, stored as an int32 just before it.
++void shim_getargc(GuestContext *ctx) {
++    if (ctx && ctx->args_addr && ctx->mem_base) {
++        ctx->rax = (uint64_t)(int64_t)*(int32_t *)(ctx->mem_base + ctx->args_addr);
++    } else {
++        ctx->rax = 0;
++    }
++    SHIM_RETURN();
++}
++
+ void shim___progname(GuestContext *ctx) {
+     if (ctx && ctx->args_addr && ctx->mem_base) {
+         uint64_t argv0 = *(uint64_t *)(ctx->mem_base + ctx->args_addr + 8ULL);
+diff --git a/pkg/runtime/modules/libkernel/ps4_kernel_sys.h b/pkg/runtime/modules/libkernel/ps4_kernel_sys.h
+index 952be80..eb0d098 100644
+--- a/pkg/runtime/modules/libkernel/ps4_kernel_sys.h
++++ b/pkg/runtime/modules/libkernel/ps4_kernel_sys.h
+@@ -102,6 +102,7 @@ void shim_sceKernelGetModuleInfoForUnwind(GuestContext *ctx);
+ void shim_sceKernelGetModuleInfoFromAddr(GuestContext *ctx);
+ void shim___progname(GuestContext *ctx);
+ void shim_getargv(GuestContext *ctx);
++void shim_getargc(GuestContext *ctx);
+ void shim_sceLibcHeapGetTraceInfo(GuestContext *ctx);
+ void shim_Need_sceLibcInternal(GuestContext *ctx);
+ void shim_sigreturn(GuestContext *ctx);
