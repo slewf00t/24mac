@@ -1,0 +1,49 @@
+name: Report a problem
+description: Something wrong in 24mac or in the game (crash, freeze, graphics, sound, controls, saving)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing 24mac! 24mac.app's **Report a Problem…** button fills in the first fields for you.
+        Please never attach game files, save files or screenshots of personal information.
+  - type: input
+    id: version
+    attributes:
+      label: 24mac version
+      placeholder: "0.2.1"
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac
+      placeholder: "Mac14,2, Apple M2, 16 GB"
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Setup mode
+      options: ["supplied", "homebrew", "unknown"]
+  - type: dropdown
+    id: area
+    attributes:
+      label: What kind of problem?
+      options: ["Crash or freeze", "Graphics", "Sound", "Controls", "Saving", "Setup or update", "Performance", "Other"]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What were you doing (game mode, menu, replay...)? What did you expect? Does it happen every time?
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log and screenshots
+      description: Drag the newest file from 24mac's logs folder here (the app shows it in Finder), plus a screenshot if it's a graphics problem.
