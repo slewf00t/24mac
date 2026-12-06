@@ -6,11 +6,11 @@ recompiler (PS4Recomp, https://github.com/wie-project/PS4Recomp, with NHL 24 fix
 No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
+New in 0.2.3: no more crash when you quit a game or finish one and go back to the menu; long
+sessions no longer run out of memory (no more hang or choppiness after an hour or more); fixed a
+freeze on the intermission menu. F12 bug reports (see PLAYING).
 Fixed in 0.2.2: team colours on helmets, gloves and skates (they were black).
-Known issues: some faces and crowd shirts can still look dark, a small glitch on the score graphic
-after a goal, replay close-ups look a bit off, the ice is slightly flat (its reflections are turned
-off because they made the ice glow white). Rare crashes or freezes can still happen.
-
+See KNOWN ISSUES AND WHAT'S NEXT below.
 
 WHAT YOU NEED
 -------------
@@ -58,9 +58,28 @@ Open 24mac.app and click "Play".
 - Saves are in ~/Library/Application Support/PS4Recomp/saves/
 - If the picture freezes for more than 10 seconds, 24mac closes the game automatically so the
   Mac doesn't lock up. Every session is logged (click "Open Logs Folder" in 24mac).
-- Found a bug? Click "Report a Problem..." in 24mac: it opens a bug report on the 24mac GitHub page
-  with your Mac model and versions filled in, and shows the newest log in Finder so you can drag it
-  into the report (needs a free GitHub account). 24mac itself never sends anything.
+- Found a bug? Press F12 (or Cmd+P) in the game right when it happens: you hear a beep, and
+  24mac saves a screenshot and marks that moment in the log. After playing, click "Make Report Zip"
+  in 24mac: it packs your newest log and those screenshots into a zip (your Mac user name is taken
+  out of the file paths) and shows it in Finder. Send the zip on Discord with a few words about what
+  happened. 24mac itself never sends anything. Zips and screenshots are in the reports folder.
+
+
+
+KNOWN ISSUES AND WHAT'S NEXT
+----------------------------
+What we know is wrong, roughly in the order we plan to work on it. F12 reports of these help.
+1. Fans in the far rows wear all black (the rows at the glass are fine).
+2. When the name/score banner fades out it can leave a solid blue rectangle for a moment.
+3. The glass behind the players reflects too white.
+4. The netting above the glass is too bright, with wavy bands.
+5. Striped ice in goal replays; replay close-ups look a bit off.
+6. Some faces can look dark; the ice is slightly flat (its reflections are off because they made
+   the ice glow white).
+7. Very long sessions: the game sometimes has to retry a memory request (you shouldn't notice it;
+   it's in the log). Rare crashes or freezes can still happen: please send an F12 report zip.
+Wish list for later: a Be a Pro close-camera lock, camera orbit with the right stick, and
+camera-relative skating.
 
 
 UPDATING
@@ -89,7 +108,7 @@ WHAT'S INSIDE
 -------------
 24mac.app                 the app: setup and Play button (it runs setup.sh and play.sh)
 setup.sh                  one-time setup: checks, then recompiles your game into eboot.app
-play.sh                   starts the game (version check, freeze guard, logs)
+play.sh                   starts the game (version check, freeze guard, logs, F12 reports)
 Play 24mac.command        double-click launcher (Terminal alternative to the app)
 engine/                   the ready-built recompiler: ps4-recomp (PS4Recomp with the NHL 24 fixes),
                           ninja, and static FreeType 2.15.0 and FFmpeg 9.1 libraries it links in
@@ -100,7 +119,7 @@ source/                   the source code of everything in engine/ and the licen
   BUILDING.txt                    how engine/ was built from these
   app/                            24mac.app's source (main.swift) and build-app.sh
   LICENSES/
-After setup: eboot.app (your recompiled game), logs/.
+After setup: eboot.app (your recompiled game), logs/, reports/ (F12 screenshots and report zips).
 Don't share eboot.app: it is built from the game's own code.
 
 

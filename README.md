@@ -34,16 +34,24 @@ never leaves the maintainer's Mac; anything else is refused. Your game folder an
 says whether an update is app-only (nothing is rebuilt) or changes the engine (the game is rebuilt automatically,
 usually about a minute).
 
-## Known problems (help wanted)
+## Known issues and what's next
 
-- Some shaders are wrong: some dark faces and crowd shirts, dark ice at stoppages, a glitchy score graphic,
-  some replay close-ups. (Black helmets, gloves and skates are fixed in 0.2.2.)
-- Direct memory can fragment after long sessions.
-- Rare crash while loading.
+- Far-away fans in the crowd are black; some faces look dark and the ice looks flat at times.
+- A blue rectangle can flash when the arena banner fades.
+- Glass looks white and the netting too bright in some camera angles.
+- Replay ice can show stripes.
+- In very long sessions the game sometimes has to retry a memory request (no crash, just logged).
 
-If you know Metal/MSL or the PS4 GPU (GCN), help with the shaders is very welcome. To report a bug, click
-**Report a Problem…** in 24mac: it opens an issue form with your Mac model and versions filled in and shows the newest
-log in Finder to attach.
+Next up: the visual bugs above, then the Be a Pro close camera, right-stick camera orbit and camera-relative skating.
+
+If you know Metal/MSL or the PS4 GPU (GCN), help with the shaders is very welcome.
+
+## Reporting a bug
+
+When something goes wrong in the game, press **F12** (or **Cmd+P**). You hear a beep: a screenshot is saved and the
+moment is marked in the log. Afterwards click **Make Report Zip** in 24mac. It packs the latest log and your F12
+screenshots into a zip (your Mac user name is blanked out) and shows it in Finder. Nothing is sent automatically;
+send the zip on Discord.
 
 ## What's in this repository
 

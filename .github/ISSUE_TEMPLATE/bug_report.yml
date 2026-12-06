@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for testing 24mac! 24mac.app's **Report a Problem…** button fills in the first fields for you.
+        Thanks for testing 24mac! Press F12 in the game when the bug happens, then attach the zip from 24mac's **Make Report Zip** button.
         Please never attach game files, save files or screenshots of personal information.
   - type: input
     id: version

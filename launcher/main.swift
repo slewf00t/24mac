@@ -806,45 +806,96 @@ final class Model: ObservableObject {
         NSWorkspace.shared.open(URL(fileURLWithPath: Kit.logsDir))
     }
 
-    /// Opens a pre-filled GitHub bug report (form .github/ISSUE_TEMPLATE/bug_report.yml) and shows the newest
-    /// log in Finder, to be dragged into the report. Nothing is sent by 24mac itself.
-    func reportProblem() {
-        guard let repo = Updates.source else {
-            alert("Bug reports aren't set up in this copy of 24mac.", "")
-            return
-        }
-        func sysctl(_ name: String) -> String {
-            var size = 0
-            guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "" }
-            var buf = [CChar](repeating: 0, count: size)
-            guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return "" }
-            return String(cString: buf)
-        }
-        var mem: UInt64 = 0
-        var memSize = MemoryLayout<UInt64>.size
-        sysctlbyname("hw.memsize", &mem, &memSize, nil, 0)
-        let mac = "\(sysctl("hw.model")), \(sysctl("machdep.cpu.brand_string")), \(mem >> 30) GB"
-        let mode = ((try? String(contentsOfFile: Kit.path(".engine-mode"), encoding: .utf8)) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        var c = URLComponents(string: "https://github.com/\(repo)/issues/new")!
-        c.queryItems = [
-            URLQueryItem(name: "template", value: "bug_report.yml"),
-            URLQueryItem(name: "version", value: Kit.version),
-            URLQueryItem(name: "mac", value: mac),
-            URLQueryItem(name: "macos", value: ProcessInfo.processInfo.operatingSystemVersionString),
-            URLQueryItem(name: "engine", value: mode.isEmpty ? "unknown" : mode),
-        ]
-        if let url = c.url { NSWorkspace.shared.open(url) }
-        // the newest game log, selected in Finder
+    /// Packs the newest game log, its memory log and the F12 screenshots of that run into
+    /// reports/24mac-report-<run>.zip and shows it in Finder. Nothing is sent anywhere: the player sends
+    /// the zip themselves (e.g. on Discord). The Mac user name is replaced by USER in the text files.
+    func makeReportZip() {
+        let fm = FileManager.default
         let dir = URL(fileURLWithPath: Kit.logsDir)
-        let logs = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
-            .filter { $0.lastPathComponent.hasPrefix("run-") }
+        let logs = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("run-") && $0.pathExtension == "log" }
         let newest = logs.max { a, b in
             let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             return da < db
         }
-        if let newest { NSWorkspace.shared.activateFileViewerSelecting([newest]) } else { openLogs() }
+        guard let log = newest else {
+            alert("There is no game log yet.", "Play first. When something goes wrong, press F12 in the game, then make the report zip.")
+            return
+        }
+        let run = String(log.deletingPathExtension().lastPathComponent.dropFirst(4))
+        let reports = Kit.dir.appendingPathComponent("reports")
+        let stage = fm.temporaryDirectory.appendingPathComponent("24mac-report-\(UUID().uuidString)")
+        let folder = stage.appendingPathComponent("24mac-report-\(run)")
+        let zip = reports.appendingPathComponent("24mac-report-\(run).zip")
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try fm.createDirectory(at: reports, withIntermediateDirectories: true)
+            // text files: the user name out of paths
+            let home = NSHomeDirectory(), user = NSUserName()
+            func scrub(_ t: String) -> String {
+                var t = t.replacingOccurrences(of: home, with: "/Users/USER")
+                if !user.isEmpty { t = t.replacingOccurrences(of: "/Users/\(user)/", with: "/Users/USER/") }
+                return t
+            }
+            var texts = [log]
+            for extra in ["mem-\(run).log", "sample-\(run).txt"] {
+                let u = dir.appendingPathComponent(extra)
+                if fm.fileExists(atPath: u.path) { texts.append(u) }
+            }
+            var marks = 0
+            for u in texts {
+                let data = (try? Data(contentsOf: u)) ?? Data()
+                let t = String(decoding: data, as: UTF8.self)
+                if u == log { marks = t.components(separatedBy: "[report] #").count - 1 }
+                try scrub(t).write(to: folder.appendingPathComponent(u.lastPathComponent), atomically: false, encoding: .utf8)
+            }
+            var shots = 0
+            let shotDir = reports.appendingPathComponent("shots-\(run)")
+            for u in ((try? fm.contentsOfDirectory(at: shotDir, includingPropertiesForKeys: nil)) ?? [])
+                where u.pathExtension == "png" {
+                try fm.copyItem(at: u, to: folder.appendingPathComponent(u.lastPathComponent))
+                shots += 1
+            }
+            func sysctl(_ name: String) -> String {
+                var size = 0
+                guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "" }
+                var buf = [CChar](repeating: 0, count: size)
+                guard sysctlbyname(name, &buf, &size, nil, 0) == 0 else { return "" }
+                return String(cString: buf)
+            }
+            var mem: UInt64 = 0
+            var memSize = MemoryLayout<UInt64>.size
+            sysctlbyname("hw.memsize", &mem, &memSize, nil, 0)
+            let mode = ((try? String(contentsOfFile: Kit.path(".engine-mode"), encoding: .utf8)) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let info = """
+                24mac report
+                24mac version: \(Kit.version)
+                Run: \(run)
+                Mac: \(sysctl("hw.model")), \(sysctl("machdep.cpu.brand_string")), \(mem >> 30) GB
+                macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)
+                Engine: \(mode.isEmpty ? "unknown" : mode)
+                F12 presses in the log: \(marks), screenshots: \(shots)
+
+                What happened (write it here or in your Discord message):
+
+                """
+            try info.write(to: folder.appendingPathComponent("README-report.txt"), atomically: true, encoding: .utf8)
+            try? fm.removeItem(at: zip)
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            p.arguments = ["-c", "-k", "--keepParent", folder.path, zip.path]
+            try p.run()
+            p.waitUntilExit()
+            try? fm.removeItem(at: stage)
+            guard p.terminationStatus == 0 else { throw NSError(domain: "24mac", code: Int(p.terminationStatus)) }
+        } catch {
+            try? fm.removeItem(at: stage)
+            alert("The report zip could not be made.", error.localizedDescription)
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([zip])
     }
 
     func showSetupLog() {
@@ -1137,6 +1188,15 @@ struct ReadyView: View {
                         "Controllers work over Bluetooth or USB. Quit the game with ⌘Q.")
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity).multilineTextAlignment(.center)
             }
+            GroupBox {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Found a bug?", systemImage: "ladybug").font(.headline)
+                    Text("Press F12 (or ⌘P) in the game right when it happens: you hear a beep, and 24mac saves a screenshot and marks the moment in the log. After playing, click Make Report Zip below and send that zip on Discord with a few words about what happened. Nothing is sent automatically.")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if Updates.enabled && m.update == nil {
                 HStack {
                     Spacer()
@@ -1154,10 +1214,8 @@ struct ReadyView: View {
             Divider()
             HStack {
                 Button("Open Logs Folder") { m.openLogs() }
-                if Updates.source != nil {
-                    Button("Report a Problem…") { m.reportProblem() }
-                        .help("Opens a bug report on the 24mac GitHub page and shows your newest log to attach")
-                }
+                Button("Make Report Zip") { m.makeReportZip() }
+                    .help("Packs your newest game log and F12 screenshots into a zip and shows it in Finder. Nothing is sent: you send the zip yourself, e.g. on Discord.")
                 Spacer()
                 Button("Set Up Again…") { m.goToSetup() }.disabled(m.gameRunning)
             }

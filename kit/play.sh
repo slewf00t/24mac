@@ -47,8 +47,13 @@ if [ -n "$HANGHUNT" ]; then
 fi
 # The ice fix is built into the runtime (FIX 22; PS4_NHL24_ICE_FIX=0 turns it off). Hand-edited shaders
 # (debugging only): PS4_GNM_MSL_OVERRIDE=<dir>.
+# Bug reports: F12 (or Cmd+P) in the game saves a screenshot in reports/shots-NAME and marks the log.
+# 24mac's "Make Report Zip" packs them with the log; nothing is sent anywhere.
+SHOTS=$HERE/reports/shots-$NAME
+mkdir -p "$SHOTS"
 PS4_APP_DIR="$GAME_DIR" PS4_DIRECT_MEM_SIZE=${PS4_DIRECT_MEM_SIZE:-8g} \
 PS4_EQ_TRACE=1 PS4_INPUT_TRACE=1 PS4_STALL_WATCHDOG=5000 PS4_GNM_HANG_REPORT_MS=3000 \
+PS4_REPORT_KEY=1 PS4_SCREENSHOT_DIR="$SHOTS" PS4_SCREENSHOT_EVERY=1000000000 \
   ./eboot.app/Contents/MacOS/eboot > $LOG 2>&1 &
 P=$!
 echo "game pid $P, log $LOG"
@@ -73,4 +78,5 @@ while kill -0 $P 2>/dev/null; do
     break
   fi
 done
+rmdir "$SHOTS" 2>/dev/null # no report screenshots this run
 echo "[play] game exited" | tee -a $LOG

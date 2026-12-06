@@ -33,7 +33,7 @@ cp "$HERE/app-src/main.swift" "$HERE/app-src/build-app.sh" "$KIT/source/app/"
 
 rm -rf "${OUT:?}"; mkdir -p "$OUT/stage"
 # a clean copy: never anything made by setup or play (game build, logs, paths)
-rsync -a --exclude '.DS_Store' --exclude 'eboot.app' --exclude 'build' --exclude 'logs' --exclude 'setup.log' \
+rsync -a --exclude '.DS_Store' --exclude 'eboot.app' --exclude 'build' --exclude 'logs' --exclude 'reports' --exclude 'setup.log' \
   --exclude '.game-folder' --exclude '.engine-mode' --exclude '.engine-built' --exclude '.update' --exclude '.update-rebuild' \
   --exclude 'PS4Recomp-src' "$KIT/" "$OUT/stage/24mac/"
 (cd "$OUT/stage" && zip -q -r -X -y "../$ZIP" 24mac)
