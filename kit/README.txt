@@ -10,7 +10,7 @@ New in 0.2.3: no more crash when you quit a game or finish one and go back to th
 sessions no longer run out of memory (no more hang or choppiness after an hour or more); fixed a
 freeze on the intermission menu. F12 bug reports (see PLAYING).
 Fixed in 0.2.2: team colours on helmets, gloves and skates (they were black).
-See KNOWN ISSUES AND WHAT'S NEXT below.
+See KNOWN ISSUES below.
 
 WHAT YOU NEED
 -------------
@@ -66,7 +66,7 @@ Open 24mac.app and click "Play".
 
 
 
-KNOWN ISSUES AND WHAT'S NEXT
+KNOWN ISSUES
 ----------------------------
 What we know is wrong, roughly in the order we plan to work on it. F12 reports of these help.
 1. Fans in the far rows wear all black (the rows at the glass are fine).
@@ -78,8 +78,6 @@ What we know is wrong, roughly in the order we plan to work on it. F12 reports o
    the ice glow white).
 7. Very long sessions: the game sometimes has to retry a memory request (you shouldn't notice it;
    it's in the log). Rare crashes or freezes can still happen: please send an F12 report zip.
-Wish list for later: a Be a Pro close-camera lock, camera orbit with the right stick, and
-camera-relative skating.
 
 
 UPDATING

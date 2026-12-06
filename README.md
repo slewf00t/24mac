@@ -34,15 +34,13 @@ never leaves the maintainer's Mac; anything else is refused. Your game folder an
 says whether an update is app-only (nothing is rebuilt) or changes the engine (the game is rebuilt automatically,
 usually about a minute).
 
-## Known issues and what's next
+## Known issues
 
 - Far-away fans in the crowd are black; some faces look dark and the ice looks flat at times.
 - A blue rectangle can flash when the arena banner fades.
 - Glass looks white and the netting too bright in some camera angles.
 - Replay ice can show stripes.
 - In very long sessions the game sometimes has to retry a memory request (no crash, just logged).
-
-Next up: the visual bugs above, then the Be a Pro close camera, right-stick camera orbit and camera-relative skating.
 
 If you know Metal/MSL or the PS4 GPU (GCN), help with the shaders is very welcome.
 
