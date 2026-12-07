@@ -59,7 +59,8 @@ Open 24mac.app and click "Play".
 - Keyboard: Space = Cross, Esc = Options, F/T/G = Square/Triangle/Circle, WASD = left stick,
   arrows = right stick, 1-4 = D-pad, Q/E = L1/R1.
 - The first games stutter a little while shaders are prepared; it gets smoother as you play.
-- Saves are in ~/Library/Application Support/PS4Recomp/saves/
+- Saves, settings and game data are in data/ inside this folder (data/saves/ for the saves). The first
+  launch copies them from the old place, ~/Library/Application Support/PS4Recomp/, and leaves that copy alone.
 - If the picture freezes for more than 10 seconds, 24mac closes the game automatically so the
   Mac doesn't lock up. Every session is logged (click "Open Logs Folder" in 24mac).
 - Found a bug? Press F12 (or Cmd+P) in the game right when it happens: you hear a beep, and
@@ -94,7 +95,7 @@ kind of update it is:
   keeps its build files: about 8 GB in the build folder).
 Your game folder and saves are never touched. The game folder 24mac uses is shown under Play.
 Coming from 0.1 (no updater yet): unzip the new version, open its 24mac.app, choose your game folder
-and run setup once (about 10 minutes). Your saves are kept (they're stored outside the folder).
+and run setup once (about 10 minutes). Your saves come along: the first launch copies them into data/.
 
 
 TERMINAL (OPTIONAL)

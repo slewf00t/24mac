@@ -225,7 +225,7 @@ enum Updates {
     }
     static var stagingDir: String { Kit.path(".update") }
     static var rebuildMarker: String { Kit.path(".update-rebuild") }
-    /// What an update replaces. Everything else (eboot.app, build/, logs/, .game-folder, saves) stays.
+    /// What an update replaces. Everything else (eboot.app, build/, logs/, .game-folder, data/ with the saves) stays.
     static let kitItems = ["engine", "source", "setup.sh", "play.sh", "Play 24mac.command", "README.txt",
                            "VERSION", "UPDATE_SOURCE", "24mac.app"]
 

@@ -31,6 +31,24 @@ if [ -z "$GAME_DIR" ]; then
 fi
 echo "game data: ${GAME_DIR:-not found}"
 cd "$HERE" || exit 1
+# Saves, settings and the game's own data (download0, temp0) live in data/ inside this folder, so
+# everything is in one place and easy to back up. Updates leave data/ alone. PS4RECOMP_DATA_DIR=<dir>
+# puts it elsewhere. The first launch copies NHL 24's saves, settings and download0 from the old
+# location; the old copy is left where it was. temp0 is a cache the game rebuilds, so it isn't copied.
+DATA_DIR=${PS4RECOMP_DATA_DIR:-$HERE/data}
+OLD_DATA="$HOME/Library/Application Support/PS4Recomp"
+if [ ! -d "$DATA_DIR" ]; then
+  TMP="$DATA_DIR.copying"
+  rm -rf "$TMP"
+  mkdir -p "$TMP/saves" "$TMP/download0" "$TMP/settings" || exit 1
+  for s in "$OLD_DATA"/saves/*"[CUSA37933]"(N/); do cp -Rp "$s" "$TMP/saves/" || exit 1; done
+  if [ -d "$OLD_DATA/download0/CUSA37933" ]; then cp -Rp "$OLD_DATA/download0/CUSA37933" "$TMP/download0/" || exit 1; fi
+  if [ -f "$OLD_DATA/settings/CUSA37933.cfg" ]; then cp -p "$OLD_DATA/settings/CUSA37933.cfg" "$TMP/settings/" || exit 1; fi
+  mv "$TMP" "$DATA_DIR" || exit 1
+  if [ -d "$OLD_DATA/saves" ]; then echo "copied NHL 24 saves and settings from $OLD_DATA to $DATA_DIR"; fi
+fi
+export PS4RECOMP_DATA_DIR=$DATA_DIR
+echo "saves and settings: $DATA_DIR"
 [ -d "$GAME_DIR/sce_sys" ] || { echo "no $EXPECT_VER game data found: run ./setup.sh first (or set GAME_DIR=...)"; exit 1; }
 V=$(app_ver "$GAME_DIR")
 [ "$V" = "$EXPECT_VER" ] || { echo "game data at $GAME_DIR is version ${V:-unknown}, this build needs $EXPECT_VER: not starting"; exit 1; }
