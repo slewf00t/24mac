@@ -387,6 +387,8 @@ final class Model: ObservableObject {
     @Published var updateProgress: Double?
     @Published var failedUpdate = false
     @Published var updatedTo: String?
+    /// The Changelog sheet (CHANGELOG.txt inside 24mac.app, so every update brings the new one)
+    @Published var showChangelog = false
     private var updateRebuild = false
     private var autoRebuildTried = false
 
@@ -1213,6 +1215,8 @@ struct ReadyView: View {
             Spacer()
             Divider()
             HStack {
+                Button("Changelog") { m.showChangelog = true }
+                    .help("What changed in each 24mac version")
                 Button("Open Logs Folder") { m.openLogs() }
                 Button("Make Report Zip") { m.makeReportZip() }
                     .help("Packs your newest game log and F12 screenshots into a zip and shows it in Finder. Nothing is sent: you send the zip yourself, e.g. on Discord.")
@@ -1220,6 +1224,43 @@ struct ReadyView: View {
                 Button("Set Up Again…") { m.goToSetup() }.disabled(m.gameRunning)
             }
         }
+    }
+}
+
+struct ChangelogView: View {
+    @EnvironmentObject var m: Model
+    static var text: String {
+        guard let url = Bundle.main.url(forResource: "CHANGELOG", withExtension: "txt"),
+              let t = try? String(contentsOf: url, encoding: .utf8) else {
+            return "The changelog is missing from this copy of 24mac."
+        }
+        return t
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Changelog", systemImage: "list.bullet.rectangle").font(.title3.bold())
+                Spacer()
+                let v = Kit.version
+                if !v.isEmpty { Text("You have 24mac \(v)").foregroundStyle(.secondary) }
+            }
+            ScrollView {
+                Text(Self.text)
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            HStack {
+                Spacer()
+                Button("Close") { m.showChangelog = false }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 560, height: 440)
     }
 }
 
@@ -1280,11 +1321,13 @@ struct TwentyFourMacApp: App {
     var body: some Scene {
         Window("24mac", id: "main") {
             ContentView().environmentObject(model)
+                .sheet(isPresented: $model.showChangelog) { ChangelogView().environmentObject(model) }
         }
         .windowResizability(.contentSize)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { Model.shared.checkForUpdates(manual: true) }
+                Button("Changelog") { Model.shared.showChangelog = true }
             }
         }
     }

@@ -33,10 +33,12 @@ from this project's releases, checked against a SHA-256 checksum **and** an Ed25
 never leaves the maintainer's Mac; anything else is refused. Your game folder and saves are never touched. The banner
 says whether an update is app-only (nothing is rebuilt) or changes the engine (the game is rebuilt automatically,
 usually about a minute).
+The **Changelog** button in 24mac lists what changed in each version.
 
 ## Known issues
 
-- Far-away fans in the crowd are black; some faces look dark and the ice looks flat at times.
+- Some faces look dark and the ice looks flat at times; the ice is dark before the opening faceoff unless PS4 Pro
+  mode is on (⌘, while playing).
 - A blue rectangle can flash when the arena banner fades.
 - Glass looks white and the netting too bright in some camera angles.
 - Replay ice can show stripes.

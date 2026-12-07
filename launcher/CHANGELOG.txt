@@ -1,0 +1,60 @@
+24mac 0.2.5 (2026-12-06)
+Fixed
+- The crowd wears team jerseys again instead of all-black shirts.
+  The game builds the crowd's clothing on the graphics card while
+  loading; 24mac now passes those textures on to the crowd.
+- New installs start in English again, and new Franchise saves can
+  be created again. Both fixes from 0.2 were missing from the
+  0.2.2 to 0.2.4 engines by mistake.
+New
+- Changelog button in 24mac (this list).
+Includes engine changes: 24mac rebuilds the game after the update
+(about a minute).
+
+24mac 0.2.4 (2026-12-06)
+Fixed
+- White "snow" dots on hair, glass and netting are gone. Some
+  shaders (lighting, hair, glass) were cut short by a safety limit
+  meant only for runaway loops; each loop now gets its own limit,
+  and loops with a fixed length always finish.
+- Long sessions: medium-size memory blocks are placed better, so
+  the game no longer has to retry memory requests after 25+
+  minutes and much more free memory stays in one piece.
+Includes engine changes: the game is rebuilt after the update. The
+first minutes of play may stutter briefly while the changed
+shaders are compiled once.
+
+24mac 0.2.3 (2026-12-06)
+Fixed
+- No more crash when you quit a game or finish one and go back to
+  the menu.
+- Long sessions: memory no longer breaks up into small pieces, so
+  no more hang or choppiness after an hour or more of play.
+- A freeze on the intermission menu between periods.
+New
+- Bug reports: press F12 (or Cmd+P) in the game when something
+  goes wrong. You hear a beep, a screenshot is saved and the
+  moment is marked in the log. Afterwards click "Make Report Zip"
+  in 24mac and send the zip on Discord. Nothing is sent
+  automatically.
+- README: a known issues list.
+
+24mac 0.2.2 (2026-12-05)
+Fixed
+- Team colours are back: helmets, gloves and skates are no longer
+  black.
+
+24mac 0.2.1 (2026-12-05)
+App-only update (the game is not rebuilt).
+- Check for Updates button under Play.
+- Report a Problem: opens a bug report with your Mac model and
+  versions filled in.
+- Your game folder is shown under Play.
+- The update banner says whether an update is app-only or includes
+  engine changes.
+- Setup works with a game folder reached through a symlink.
+
+24mac 0.2 (2026-12-05)
+- Franchise mode saves work.
+- English is the default language.
+- 24mac can update itself.
