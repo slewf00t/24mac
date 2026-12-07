@@ -1696,10 +1696,20 @@ index 74ef47d..3a1cba2 100644
  }
  
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
-index bacb1b1..cb602df 100644
+index bacb1b1..159ecab 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
-@@ -16,7 +16,9 @@ namespace ps4gnm {
+@@ -6,7 +6,9 @@
+ // loop iterations; a loop that finds it used up is left, and the shader is named in the log.
+ #pragma once
+ 
++#include <ctype.h>
+ #include <stdint.h>
++#include <stdlib.h>
+ #include <stdio.h>
+ 
+ #include <string>
+@@ -16,7 +18,9 @@ namespace ps4gnm {
  
  // shortcut: one fixed budget per invocation, far above what the shaders seen so far need; a title
  // that legitimately loops longer needs PS4_GNM_LOOP_BUDGET (0: no budget).
@@ -1710,6 +1720,58 @@ index bacb1b1..cb602df 100644
  
  // msl (as SPIRV-Cross writes it: braces on their own lines) with the budget added to every loop.
  // log: also report an exhausted budget with os_log (compile with enableLogging). Loops with a
+@@ -43,14 +47,8 @@ inline std::string AddLoopBudget(const std::string& msl, uint32_t budget, bool l
+     std::vector<std::string> add(lines.size()); // appended after line i
+     std::vector<std::string> before(lines.size());
+     unsigned loops = 0; // numbered in source order, to name the one that ran out
+-    size_t function_open = 0; // the "{" in column 0 of the current top-level block
+-    bool declared[2] = {};
+     for (size_t i = 0; i + 1 < lines.size(); ++i) {
+-        if (lines[i] == "{") {
+-            function_open = i;
+-            declared[0] = declared[1] = false;
+-            continue;
+-        }
++        if (lines[i] == "{") continue;
+         const std::string head = code(i);
+         if (head != "do" && head.rfind("for (", 0) != 0 && head.rfind("while (", 0) != 0) continue;
+         if (code(i + 1) != "{") continue; // the "while (...);" closing a do loop
+@@ -63,12 +61,30 @@ inline std::string AddLoopBudget(const std::string& msl, uint32_t budget, bool l
+             if (lines[end].find("threadgroup_barrier(") != std::string::npos) sync = true;
+             if (code(end).rfind("switch (", 0) == 0) has_switch = true;
+         }
+-        const std::string var = sync ? "ps4SyncBudget" : "ps4LoopBudget";
+-        if (!declared[sync]) {
+-            add[function_open] += "    uint " + var + " = " + std::to_string(budget) + "u;\n";
+-            declared[sync] = true;
+-        }
++        // NHL24 fix 34: one counter PER LOOP, set when the loop is entered. With one counter per
++        // invocation (before), fix 19's budget of 1024 was shared by all loops of a shader: lighting
++        // and hair shaders with several (nested) loops legitimately need more in total, so their
++        // later loops were skipped and the pixel came out as garbage (NaN "snow" dots, mem33:
++        // 26 shaders logged "exhausted"). A runaway loop is still cut after `budget` steps.
+         const unsigned loop = loops++;
++        const std::string var = std::string(sync ? "ps4SyncBudget" : "ps4LoopBudget") + std::to_string(loop);
++        // A loop whose first test is against a literal ("if (!(_163 < 4096u))", e.g. a 4096-sample
++        // lighting LUT) runs exactly that often: it gets that many steps, so it is never cut short.
++        uint32_t steps = budget;
++        for (size_t k = i + 2; k < end && k < i + 5; ++k) {
++            const std::string c = code(k);
++            if (c.rfind("if (!(", 0) != 0) continue;
++            const size_t lt = c.find(" < ");
++            if (lt == std::string::npos) break;
++            size_t d = lt + 3, n = 0;
++            while (d + n < c.size() && isdigit((unsigned char)c[d + n])) ++n;
++            if (n && n <= 9 && c.compare(d + n, 4, "u))") == 0) {
++                const unsigned long lit = strtoul(c.substr(d, n).c_str(), nullptr, 10);
++                if (lit + 2 > steps && lit <= (1u << 20)) steps = (uint32_t)lit + 2;
++            }
++            break;
++        }
++        before[i] += "uint " + var + " = " + std::to_string(steps) + "u;\n";
+         std::string check = "if (" + var + " <= 1u) { ";
+         if (log) {
+             char msg[112];
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
 index 3a41ebd..e2cac13 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
@@ -2732,7 +2794,7 @@ index 84984c7..5891df3 100644
  bool recomp_vm_split_extent_at(GuestContext *proc, uint64_t at);
  int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, bool committed);
 diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.c b/pkg/runtime/kernel/memory/ps4_direct_mem.c
-index 6453128..dbb0b75 100644
+index 6453128..9b9c6e5 100644
 --- a/pkg/runtime/kernel/memory/ps4_direct_mem.c
 +++ b/pkg/runtime/kernel/memory/ps4_direct_mem.c
 @@ -6,6 +6,7 @@
@@ -2889,7 +2951,7 @@ index 6453128..dbb0b75 100644
  int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t length, size_t alignment, int type, off_t *physAddrOut) {
      (void)type;
      printf("[ps4-mem] sceKernelAllocateDirectMemory: start=0x%llx end=0x%llx len=%zu (%.2f MB) align=%zu type=%d\n",
-@@ -334,16 +452,67 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
+@@ -334,16 +452,70 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
      pthread_mutex_lock(&g_direct_mutex);
      DirectMemBlock *best = NULL;
      size_t alloc_start = 0;
@@ -2952,7 +3014,10 @@ index 6453128..dbb0b75 100644
 +        static size_t mid_limit = (size_t)-1;
 +        if (mid_limit == (size_t)-1) {
 +            const char *e = getenv("PS4_DMEM_MID_LIMIT");
-+            mid_limit = e ? (size_t)strtoull(e, NULL, 0) : (8u << 20);
++            mid_limit = e ? (size_t)strtoull(e, NULL, 0) : (16u << 20) + 16384;
++            // NHL24 fix 33: up to and including 16 MiB (was < 8 MiB). Run crash17: 333 failed 8-16 MiB
++            // requests after ~25 min (largest free 8176 KiB of 3.2 GiB free); offline replay: 0 fail and
++            // the largest free block at the end grows from 237 to ~700 MiB.
 +        }
 +        if (g_dm_zone_lo && aligned_len < mid_limit)
 +            best = dm_fit_top(s_lo, s_hi < g_dm_zone_lo ? s_hi : (size_t)g_dm_zone_lo, aligned_len, alignment,
@@ -2967,7 +3032,7 @@ index 6453128..dbb0b75 100644
      }
  
      // Bookkeeping for the split: a leading free block and a trailing one, made before any change.
-@@ -351,6 +520,8 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
+@@ -351,6 +523,8 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
      DirectMemBlock *pad_block = best && front_pad ? (DirectMemBlock *)calloc(1, sizeof(DirectMemBlock)) : NULL;
      DirectMemBlock *tail = best && best->size - front_pad > aligned_len ? (DirectMemBlock *)calloc(1, sizeof(DirectMemBlock)) : NULL;
      if (!best || (front_pad && !pad_block) || (best->size - front_pad > aligned_len && !tail)) {
@@ -2976,7 +3041,7 @@ index 6453128..dbb0b75 100644
          pthread_mutex_unlock(&g_direct_mutex);
          free(pad_block);
          free(tail);
-@@ -385,7 +556,11 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
+@@ -385,7 +559,11 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
  
      best->is_free = 0;
      best->memory_type = type;
@@ -2988,7 +3053,7 @@ index 6453128..dbb0b75 100644
      pthread_mutex_unlock(&g_direct_mutex);
  
      return 0;
-@@ -398,7 +573,10 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
+@@ -398,7 +576,10 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
  #else
      if (alignment == 0) alignment = 4096;
  #endif
@@ -3000,7 +3065,7 @@ index 6453128..dbb0b75 100644
  
      ps4_direct_mem_init();
  
-@@ -429,12 +607,24 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
+@@ -429,12 +610,24 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
      }
  
      // If no fixed address requested or fixed mapping failed, allocate dynamically with alignment (unless MAP_FIXED was required)
@@ -3026,7 +3091,7 @@ index 6453128..dbb0b75 100644
          pthread_mutex_unlock(&g_direct_mutex);
          return 0x8002000c; // ORBIS_KERNEL_ERROR_ENOMEM
      }
-@@ -525,8 +715,10 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
+@@ -525,8 +718,10 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
          pthread_mutex_unlock(&g_direct_mutex);
          return 0x8002000c; // ENOMEM
      }
@@ -3037,7 +3102,7 @@ index 6453128..dbb0b75 100644
              // Fresh pages give the memory back to the host (madvise(MADV_DONTNEED) does not on
              // macOS). No guest range maps them any more.
              if (g_phys_base && (uint64_t)b->phys_offset + b->size <= g_phys_size &&
-@@ -538,6 +730,9 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
+@@ -538,6 +733,9 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
              b->mapped_guest_vaddr = 0;
          }
      }
@@ -3047,7 +3112,7 @@ index 6453128..dbb0b75 100644
      // Coalesce neighbouring free blocks.
      for (DirectMemBlock *b = g_direct_blocks; b && b->next;) {
          DirectMemBlock *next = b->next;
-@@ -568,14 +763,25 @@ int sceKernelMapNamedFlexibleMemory(GuestContext *ctx, void **addrInOut, size_t
+@@ -568,14 +766,25 @@ int sceKernelMapNamedFlexibleMemory(GuestContext *ctx, void **addrInOut, size_t
  
      // In Orbis OS, flexible memory allocations are aligned to 64KB (0x10000)
      size_t alignment = 65536;
@@ -3074,7 +3139,7 @@ index 6453128..dbb0b75 100644
      if (vaddr == (uint64_t)-1 && !(flags & 0x10)) {
          vaddr = recomp_vm_alloc_named_aligned(ctx, aligned_len, alignment, prot, flags, tag);
      }
-@@ -603,14 +809,26 @@ int sceKernelReserveVirtualRange(GuestContext *ctx, void **addrInOut, size_t len
+@@ -603,14 +812,26 @@ int sceKernelReserveVirtualRange(GuestContext *ctx, void **addrInOut, size_t len
  
      if (!ctx || !addrInOut || length == 0) return 0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
      if (alignment == 0) alignment = 65536;
@@ -3102,7 +3167,7 @@ index 6453128..dbb0b75 100644
      if (vaddr == (uint64_t)-1 && !(flags & 0x10)) {
          vaddr = recomp_vm_alloc_named_aligned(ctx, aligned_len, alignment, PROT_NONE, flags, "reserved");
      }
-@@ -969,10 +1187,10 @@ void shim_sceKernelAvailableDirectMemorySize(GuestContext *ctx) {
+@@ -969,10 +1190,10 @@ void shim_sceKernelAvailableDirectMemorySize(GuestContext *ctx) {
                              cand_start = (cand_start + alignment - 1) & ~(alignment - 1);
                          }
                          uint64_t cand_end = b_end > searchEnd ? searchEnd : b_end;
@@ -3115,7 +3180,7 @@ index 6453128..dbb0b75 100644
                          }
                      }
                  }
-@@ -1018,6 +1236,36 @@ void shim_sceKernelMapDirectMemory(GuestContext *ctx) {
+@@ -1018,6 +1239,36 @@ void shim_sceKernelMapDirectMemory(GuestContext *ctx) {
      SHIM_RETURN();
  }
  
@@ -3152,7 +3217,7 @@ index 6453128..dbb0b75 100644
  void shim_sceKernelReleaseDirectMemory(GuestContext *ctx) {
      off_t physAddr = (off_t)ctx->rdi;
      size_t length = (size_t)ctx->rsi;
-@@ -1445,7 +1693,14 @@ static int batch_fixed_result(GuestContext *ctx, int result, uint64_t requested,
+@@ -1445,7 +1696,14 @@ static int batch_fixed_result(GuestContext *ctx, int result, uint64_t requested,
  }
  
  int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut) {
@@ -3168,7 +3233,7 @@ index 6453128..dbb0b75 100644
      int result = 0;
      int processed = 0;
      for (int i = 0; i < numEntries; i++) {
-@@ -1458,7 +1713,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int
+@@ -1458,7 +1716,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int
          void *mapped = (void *)e->start;
          switch (e->operation) {
          case ORBIS_KERNEL_BATCH_MAP_DIRECT:
@@ -3177,7 +3242,7 @@ index 6453128..dbb0b75 100644
                                                (off_t)e->offset, 0);
              result = batch_fixed_result(ctx, result, e->start, mapped, e->length);
              if (result == 0) e->start = (uint64_t)mapped;
-@@ -1470,7 +1725,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int
+@@ -1470,7 +1728,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int
              result = sceKernelMprotect(ctx, (const void *)e->start, (size_t)e->length, prot);
              break;
          case ORBIS_KERNEL_BATCH_MAP_FLEXIBLE:
@@ -3186,7 +3251,7 @@ index 6453128..dbb0b75 100644
              result = batch_fixed_result(ctx, result, e->start, mapped, e->length);
              if (result == 0) e->start = (uint64_t)mapped;
              break;
-@@ -1493,3 +1748,12 @@ void shim_sceKernelBatchMap(GuestContext *ctx) {
+@@ -1493,3 +1751,12 @@ void shim_sceKernelBatchMap(GuestContext *ctx) {
      ctx->rax = (uint64_t)(int64_t)rc;
      SHIM_RETURN();
  }

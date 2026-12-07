@@ -6,6 +6,8 @@ recompiler (PS4Recomp, https://github.com/wie-project/PS4Recomp, with NHL 24 fix
 No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
+New in 0.2.4: no more white "snow" dots on hair, glass and netting; steadier memory in long
+sessions.
 New in 0.2.3: no more crash when you quit a game or finish one and go back to the menu; long
 sessions no longer run out of memory (no more hang or choppiness after an hour or more); fixed a
 freeze on the intermission menu. F12 bug reports (see PLAYING).
@@ -67,7 +69,7 @@ Open 24mac.app and click "Play".
 
 
 KNOWN ISSUES
-----------------------------
+------------
 What we know is wrong, roughly in the order we plan to work on it. F12 reports of these help.
 1. Fans in the far rows wear all black (the rows at the glass are fine).
 2. When the name/score banner fades out it can leave a solid blue rectangle for a moment.
@@ -76,8 +78,7 @@ What we know is wrong, roughly in the order we plan to work on it. F12 reports o
 5. Striped ice in goal replays; replay close-ups look a bit off.
 6. Some faces can look dark; the ice is slightly flat (its reflections are off because they made
    the ice glow white).
-7. Very long sessions: the game sometimes has to retry a memory request (you shouldn't notice it;
-   it's in the log). Rare crashes or freezes can still happen: please send an F12 report zip.
+7. Rare crashes or freezes can still happen: please send an F12 report zip.
 
 
 UPDATING

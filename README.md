@@ -40,7 +40,6 @@ usually about a minute).
 - A blue rectangle can flash when the arena banner fades.
 - Glass looks white and the netting too bright in some camera angles.
 - Replay ice can show stripes.
-- In very long sessions the game sometimes has to retry a memory request (no crash, just logged).
 
 If you know Metal/MSL or the PS4 GPU (GCN), help with the shaders is very welcome.
 
