@@ -4801,3 +4801,156 @@ index 952be80..eb0d098 100644
  void shim_sceLibcHeapGetTraceInfo(GuestContext *ctx);
  void shim_Need_sceLibcInternal(GuestContext *ctx);
  void shim_sigreturn(GuestContext *ctx);
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+index 6f18066..ad04e1e 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/ir/passes/resource_patching_pass.cpp
+@@ -2322,7 +2322,12 @@ IR::U32 CalculateBufferAddress(IR::IREmitter& ir, const IR::Inst& inst, const In
+         const IR::U32 vgpr_index = IR::GetBufferIndexArg(&inst);
+         index = ir.IAdd(index, vgpr_index);
+     }
+-    if (buffer.add_tid_enable) {
++    // PS4Recomp (FIX 38): outside compute, ADD_TID_ENABLE has been seen only on null V#s (base 0,
++    // NHL 24 vertex shaders), whose dword3 is not a real buffer word. Those reads are out of range
++    // whatever the index, so the bit is dropped there instead of failing the whole shader.
++    if (buffer.add_tid_enable && info.sw_stage != SwStage::Compute && buffer.base_address == 0) {
++        LOG_WARNING(Render_Recompiler, "ignoring ADD_TID_ENABLE on a null V# outside compute");
++    } else if (buffer.add_tid_enable) {
+         ASSERT_MSG(info.sw_stage == SwStage::Compute,
+                    "Thread ID buffer addressing is not supported outside of compute (V# base {:#x} "
+                    "stride {} num_records {:#x} dword3 {:#010x}).",
+@@ -2497,6 +2502,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
+         case AmdGpu::ImageType::Color2D:
+         case AmdGpu::ImageType::Color2DMsaa:
+         case AmdGpu::ImageType::Color2DArray:
++        case AmdGpu::ImageType::Color2DMsaaArray:
+         case AmdGpu::ImageType::Cube:
+             return ir.CompositeConstruct(read(0), read(8));
+         case AmdGpu::ImageType::Color3D:
+@@ -2547,6 +2553,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
+         case AmdGpu::ImageType::Color2D:
+         case AmdGpu::ImageType::Color2DMsaa:
+         case AmdGpu::ImageType::Color2DArray:
++        case AmdGpu::ImageType::Color2DMsaaArray:
+         case AmdGpu::ImageType::Cube:
+             // (du/dx, dv/dx), (du/dy, dv/dy)
+             addr_reg = addr_reg + 4;
+@@ -2624,6 +2631,12 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
+         case AmdGpu::ImageType::Color2DMsaa:  // x, y
+             addr_reg = addr_reg + 2;
+             return ir.CompositeConstruct(get_coord(addr_reg - 2, 0), get_coord(addr_reg - 1, 1));
++        case AmdGpu::ImageType::Color2DMsaaArray: // x, y, slice
++            // PS4Recomp (FIX 38): a sample of a multisampled array is a fetch of sample 0 (like
++            // Color2DMsaa); the slice is an index, never normalized: round it to the nearest layer.
++            addr_reg = addr_reg + 3;
++            return ir.CompositeConstruct(get_coord(addr_reg - 3, 0), get_coord(addr_reg - 2, 1),
++                                         ir.ConvertFToU(32, ir.FPRoundEven(get_addr_reg(addr_reg - 1))));
+         case AmdGpu::ImageType::Color2DArray: // x, y, slice
+         case AmdGpu::ImageType::Cube:         // x, y, face
+         case AmdGpu::ImageType::Color3D:      // x, y, z
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+index 9f58fbb..4b620ba 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+@@ -258,7 +258,9 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
+         const Id image = ctx.OpLoad(texture.image_type, texture.id);
+         const Id zero = ctx.u32_zero_value;
+         const auto mips{[&] { return has_mips ? ctx.OpImageQueryLevels(ctx.U32[1], image) : zero; }};
+-        const bool uses_lod{texture.view_type != AmdGpu::ImageType::Color2DMsaa && !texture.is_storage};
++        const bool is_ms{texture.view_type == AmdGpu::ImageType::Color2DMsaa ||
++                         texture.view_type == AmdGpu::ImageType::Color2DMsaaArray};
++        const bool uses_lod{!is_ms && !texture.is_storage};
+         const auto query{[&](Id type) {
+             return uses_lod ? ctx.OpImageQuerySizeLod(type, image, lod)
+                             : ctx.OpImageQuerySize(type, image);
+@@ -277,6 +279,8 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
+         case AmdGpu::ImageType::Color2D:
+         case AmdGpu::ImageType::Color2DMsaa:
+             return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[2]), zero, mips());
++        case AmdGpu::ImageType::Color2DMsaaArray: // PS4Recomp (FIX 38): no mips to query
++            return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[3]), zero);
+         case AmdGpu::ImageType::Color2DArray:
+         case AmdGpu::ImageType::Cube:
+         case AmdGpu::ImageType::Color3D:
+@@ -322,7 +326,8 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod
+         Id texel;
+         if (!texture.is_storage) {
+             const Id image = ctx.OpLoad(texture.image_type, texture.id);
+-            if (texture.view_type == AmdGpu::ImageType::Color2DMsaa) {
++            if (texture.view_type == AmdGpu::ImageType::Color2DMsaa ||
++                texture.view_type == AmdGpu::ImageType::Color2DMsaaArray) {
+                 // GCN hardware wraps out-of-range MSAA sample indices
+                 if (Sirit::ValidId(ms)) {
+                     const Id sample_count = ctx.OpImageQuerySamples(ctx.U32[1], image);
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index 7308bf0..9fc95ff 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -1130,6 +1130,8 @@ Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
+         return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, true, false, sampled, format);
+     case AmdGpu::ImageType::Color2DMsaa:
+         return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, false, true, sampled, format);
++    case AmdGpu::ImageType::Color2DMsaaArray: // PS4Recomp (FIX 38)
++        return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, true, true, sampled, format);
+     case AmdGpu::ImageType::Color3D:
+         return ctx.TypeImage(sampled_type, spv::Dim::Dim3D, false, false, false, sampled, format);
+     default:
+diff --git a/docs/gcn-recompiler-custom-patches.md b/docs/gcn-recompiler-custom-patches.md
+index 2a17166..ac1aba6 100644
+--- a/docs/gcn-recompiler-custom-patches.md
++++ b/docs/gcn-recompiler-custom-patches.md
+@@ -501,3 +501,11 @@ Hogwarts Legacy binds 1x1 RGBA8 T#s to depth-compare instructions. No authoritat
+ - **Trade-off**: A dispatch on the fallback reads zeros from a slot whose T# it may really read (a light texture), until its own pipeline is ready. The user chose this over the waits on 2026-12-02. Only compute dispatches do it. A draw whose shader is compiling is skipped, as before.
+ - **Test**: `gcn_test --selftest` (`selftest_ps_image_variants`): a 3D T# and a 2D sRGB T# fit the 2D+cube permutation with one slot unbound and its variant bindings zero; a 2D T# reports no miss. Game, 170 s to the intro cutscene: cold run 13.0 s of long frames (was 28.2 s), lighting-kernel waits 4 / 2.6 s (was 11 / 13.8 s). Warm run 2.4 s of long frames, none over 1 s, no kernel waits (was about 14 s). The fallback ran 17 times cold and 2 times warm. Skip reasons unchanged; no visible defect in the run's screenshots.
+ - **Limits**: The 4 remaining cold waits are kernels with no built permutation to fall back to. Searching for a fallback builds the flattened data once per built permutation of the program, only while the new permutation's pipeline is not ready.
++
++### 6.32 Multisampled array images; ADD_TID on null V#s outside compute
++
++- **Files**: `ir/passes/resource_patching_pass.cpp` (`PatchImageSampleArgs`: offsets, derivatives and coordinates for `Color2DMsaaArray`; `CalculateBufferAddress`), `backend/spirv/spirv_emit_context.cpp` (`ImageType`), `backend/spirv/emit_spirv_image.cpp` (`EmitImageQueryDimensions`, `EmitImageRead`), `tools/gcn_test.mm` (test-only `GCN_TEST_FAKE_SHARP`, `GCN_TEST_TRACE_READS`).
++- **Change**: A sample of a `Color2DMsaaArray` view (MSAA T#, instruction `da` set) takes x, y and a slice. Like `Color2DMsaa`, it becomes a read of sample 0. The slice is a layer index, rounded to the nearest even and never normalized. SPIR-V declares the view as an arrayed multisampled 2D image, which is `texture2d_ms_array` in MSL. Its size query returns width, height and layers, with no mip query. Its reads wrap the sample index like `Color2DMsaa` reads do. Outside compute, a V# with `ADD_TID_ENABLE` and base address 0 drops the thread-ID term with a warning. Before, it asserted.
++- **Rationale**: NHL 24 (run dumpsetpc, 2026-12-07). Six compute kernels (0x720549000, 0x720d1e000, 0x720ded000, 0x721042000, 0x7210ab000, 0x72112a000) sample an MSAA array T#. They failed with `resource_patching_pass.cpp:2634 Unreachable code`, and older runs hit `spirv_emit_context.cpp ImageType: Invalid texture type Color2DMsaaArray`. Two vertex shaders (0x721d7c000, 0x7235c9800) read null V#s (base 0, `dword3` 0x06d50e80 and 0x33be4cc0, not real buffer words) whose bit 23 is set. They failed with `CalculateBufferAddress: Thread ID buffer addressing is not supported outside of compute`. Each failed shader's draws or dispatches were skipped. The renderer already creates `MTLTextureType2DMultisampleArray` textures for type 15 T#s.
++- **Test**: the dumped programs with `gcn_test --zero-mem` and a forced sharp. `GCN_TEST_FAKE_SHARP="00001000 00A00000 003FC0FF F0020FAC 001FE003 0 0 0"` gives every slot a 4-sample, 4-layer MSAA array. The old code fails all six kernels at 2634, as in the game. The new code emits `texture2d_ms_array` and `read(xy, slice, 0)`. The remaining Metal error there is the test's own: the forced sharp also makes the kernels' storage images multisampled, which Metal cannot write. `GCN_TEST_FAKE_SHARP="00000000 00000000 00000005 06d50e80 …"` (twice) fails both vertex shaders at 2330 with the old code and passes with the new one. All 8 pass `--zero-mem` without a forced sharp, as before.
++- **Limits**: A real `ADD_TID_ENABLE` buffer outside compute (base != 0) still asserts: the lane order of a vertex or pixel wave has no Metal equivalent.
+diff --git a/3rdparty/gcn-recompiler/tools/gcn_test.mm b/3rdparty/gcn-recompiler/tools/gcn_test.mm
+index fb0df2c..3abd4ce 100644
+--- a/3rdparty/gcn-recompiler/tools/gcn_test.mm
++++ b/3rdparty/gcn-recompiler/tools/gcn_test.mm
+@@ -59,6 +59,7 @@ void Add32(uint64_t base, const std::vector<uint32_t>& w) {
+ 
+     static bool Read(void* ctx, uint64_t addr, void* dst, uint64_t size) {
+         auto* m = static_cast<FakeMem*>(ctx);
++        if (getenv("GCN_TEST_TRACE_READS")) fprintf(stderr, "read %#llx +%llu\n", (unsigned long long)addr, (unsigned long long)size);
+         for (const auto& r : m->regions) {
+             if (addr >= r.base && addr + size <= r.base + r.data.size()) {
+                 std::memcpy(dst, r.data.data() + (addr - r.base), size);
+@@ -69,14 +70,27 @@ static bool Read(void* ctx, uint64_t addr, void* dst, uint64_t size) {
+             return false;
+         }
+         auto* d = static_cast<uint32_t*>(dst);
+-        if (size == 256) {
++        if (size == 256 && !getenv("GCN_TEST_FAKE_SHARP")) {
+             for (uint64_t i = 0; i < size / 4; i++) {
+                 d[i] = 0xBE802000u; // s_setpc_b64 s[0:1] -> empty fetch shader
+             }
+             return true;
+         }
+-        static const uint32_t tsharp[8] = {0x00001000, 0x00A00000, 0x003FC0FF, 0x90000FAC,
+-                                           0x001FE000, 0, 0, 0};
++        static uint32_t tsharp[8] = {0x00001000, 0x00A00000, 0x003FC0FF, 0x90000FAC,
++                                     0x001FE000, 0, 0, 0};
++        // GCN_TEST_FAKE_SHARP="d0 d1 ... d7" (hex): use these 8 dwords instead (TEST ONLY)
++        static const bool overridden = [] {
++            if (const char* e = getenv("GCN_TEST_FAKE_SHARP")) {
++                for (int i = 0; i < 8 && *e; i++) {
++                    char* end;
++                    tsharp[i] = (uint32_t)strtoul(e, &end, 16);
++                    e = end;
++                }
++                return true;
++            }
++            return false;
++        }();
++        (void)overridden;
+         auto* b = static_cast<uint8_t*>(dst);
+         for (uint64_t i = 0; i < size; i++) {
+             const uint64_t a = addr + i;
