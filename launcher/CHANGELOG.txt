@@ -1,3 +1,16 @@
+24mac 0.2.6 (2026-12-07)
+New
+- Swap A/B and X/Y buttons: a setting for Xbox-style controllers
+  (Cmd+, in the game). Takes effect right away.
+- Saves and settings now live in a data folder next to 24mac, so
+  everything is in one place and easy to back up. The first launch
+  copies your saves over; the old copy is left where it was.
+Improved
+- Score banner and on-screen text after goals: two changes aimed at
+  the dotted or garbled look. Not fully fixed yet.
+Includes engine changes: 24mac rebuilds the game after the update
+(about a minute).
+
 24mac 0.2.5 (2026-12-06)
 Fixed
 - The crowd wears team jerseys again instead of all-black shirts.

@@ -375,6 +375,8 @@ final class Model: ObservableObject {
     @Published var detail = ""
     @Published var progress: Double?
     @Published var progressText = ""
+    /// The newest build steps from setup.log, shown live during the build
+    @Published var buildSteps: [String] = []
     @Published var elapsed: TimeInterval = 0
     @Published var failure = ""
     // play
@@ -389,6 +391,14 @@ final class Model: ObservableObject {
     @Published var updatedTo: String?
     /// The Changelog sheet (CHANGELOG.txt inside 24mac.app, so every update brings the new one)
     @Published var showChangelog = false
+    /// The one-time "Before you play" sheet (shown on the first click of Play)
+    @Published var showPlayIntro = false
+    /// "Last session: 42 min, closed normally" under Play
+    @Published var lastSession = UserDefaults.standard.string(forKey: Model.lastSessionKey) ?? ""
+    static let introKey = "seenPlayIntro"
+    static let lastSessionKey = "lastSession"
+    private var playStarted = Date()
+    private var stopRequested = false
     private var updateRebuild = false
     private var autoRebuildTried = false
 
@@ -500,7 +510,7 @@ final class Model: ObservableObject {
             screen = .failed
             return
         }
-        phase = "Starting…"; detail = ""; progress = nil; progressText = ""
+        phase = "Starting…"; detail = ""; progress = nil; progressText = ""; buildSteps = []
         failure = ""; outputBuffer = ""; outputLines = []; cancelled = false
         setupStart = Date(); elapsed = 0
 
@@ -638,6 +648,38 @@ final class Model: ObservableObject {
         }
         guard let re = try? NSRegularExpression(pattern: #"\[(\d+)/(\d+)\]"#) else { return }
         let ns = tail as NSString
+        // the newest build steps, shown live under the progress bar ("Compiling code_0042.s")
+        var steps: [String] = []
+        for raw in tail.split(separator: "\n").suffix(400) {
+            let line = String(raw)
+            guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { continue }
+            let rest = line[line.index(after: close)...].split(separator: " ", maxSplits: 1)
+            guard rest.count == 2 else { continue }
+            let file = (String(rest[1]).split(separator: " ").last.map(String.init) ?? "") as NSString
+            // what the step does, in plain words
+            let name = file.lastPathComponent
+            let dir = file.deletingLastPathComponent
+            let what: String
+            if rest[0] == "LINK" {
+                what = "Putting it all together into the Mac app"
+            } else if name.hasPrefix("code_") || name.hasPrefix("data_") {
+                what = "Recompiling PS4 game code to ARM (Apple Silicon)"
+            } else if dir.contains("GnmDriver") || dir.contains("Gnm") {
+                what = "Building the engine: graphics (PS4 GPU to Metal)"
+            } else if dir.contains("Audio") || dir.contains("Ajm") || dir.contains("Ngs") {
+                what = "Building the engine: sound"
+            } else if dir.contains("Pad") || dir.contains("UserService") {
+                what = "Building the engine: controllers"
+            } else if dir.contains("runtime") || dir.contains("modules") || dir.contains("core") {
+                what = "Building the engine: PS4 system emulation"
+            } else {
+                what = "Building"
+            }
+            let step = "\(line[...close]) \(what): \(name)"
+            if steps.last != step { steps.append(step) }
+        }
+        let recent = Array(steps.suffix(6))
+        if recent != buildSteps { buildSteps = recent }
         if let m = re.matches(in: tail, range: NSRange(location: 0, length: ns.length)).last,
            let a = Double(ns.substring(with: m.range(at: 1))), let b = Double(ns.substring(with: m.range(at: 2))), b > 0 {
             progress = min(1, a / b)
@@ -649,6 +691,10 @@ final class Model: ObservableObject {
 
     func play() {
         guard !gameRunning, !setupRunning else { return }
+        if !UserDefaults.standard.bool(forKey: Self.introKey) {
+            showPlayIntro = true // play() again from its "OK, Let's Play" button
+            return
+        }
         note = ""
         justFinished = false
         let stamp = { () -> String in
@@ -672,13 +718,75 @@ final class Model: ObservableObject {
             return
         }
         playProc = p
+        playStarted = Date()
+        stopRequested = false
         gameRunning = true
+    }
+
+    func playAfterIntro() {
+        UserDefaults.standard.set(true, forKey: Self.introKey)
+        showPlayIntro = false
+        play()
+    }
+
+    /// Stop Game: asks the game to quit (SIGTERM), and forces it after 5 s if it doesn't.
+    func stopGame() {
+        let a = NSAlert()
+        a.messageText = "Stop NHL 24?"
+        a.informativeText = "⌘Q in the game is the gentlest way to quit. Stop it here if the game doesn't respond. Anything the game hasn't saved yet is lost. Your saves and game folder are not touched."
+        a.addButton(withTitle: "Stop Game")
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        stopRequested = true
+        Self.signalGame("-TERM")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            if gameIsRunning() { Model.signalGame("-KILL") }
+        }
+    }
+
+    private static func signalGame(_ sig: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        p.arguments = [sig, "-f", "MacOS/eboot$"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+    }
+
+    /// How the session ended, from play.sh's output and the end of the game's log.
+    private func recordSession(_ out: String, froze: Bool) {
+        let mins = max(0, Int(Date().timeIntervalSince(playStarted) / 60))
+        var how = "closed normally"
+        if froze {
+            how = "the picture froze, so 24mac closed the game"
+        } else if stopRequested {
+            how = "stopped from 24mac"
+        } else if let r = out.range(of: #"log (\S+\.log)"#, options: .regularExpression) {
+            let rel = String(out[r].dropFirst(4))
+            if let fh = FileHandle(forReadingAtPath: Kit.path(rel)) {
+                defer { try? fh.close() }
+                let end = (try? fh.seekToEnd()) ?? 0
+                try? fh.seek(toOffset: end > 65536 ? end - 65536 : 0)
+                let tail = String(decoding: (try? fh.readToEnd()) ?? Data(), as: UTF8.self)
+                if tail.contains("libc++abi: terminating") || tail.contains("[threads] dump") {
+                    how = "the game crashed (Make Report Zip helps us fix it)"
+                }
+            }
+        }
+        let f = DateFormatter()
+        f.dateStyle = .short
+        f.timeStyle = .short
+        lastSession = "Last session (\(f.string(from: Date()))): \(mins < 1 ? "under a minute" : "\(mins) min"), \(how)."
+        UserDefaults.standard.set(lastSession, forKey: Self.lastSessionKey)
     }
 
     private func playEnded(_ status: Int32, _ out: String) {
         playProc = nil
         gameRunning = gameIsRunning()
-        if out.contains("frozen for") || out.contains("killing the game") {
+        let froze = out.contains("frozen for") || out.contains("killing the game")
+        if status == 0 || froze { recordSession(out, froze: froze) }
+        if froze {
             note = "The game froze, so 24mac closed it to keep your Mac safe. If it keeps happening, send the newest file in the logs folder."
         } else if status != 0 {
             // play.sh's refusals, in plain words (its own text is written for Terminal users)
@@ -1090,6 +1198,31 @@ struct SetupProgressView: View {
                 Spacer()
                 Text(timeString(m.elapsed)).monospacedDigit().foregroundStyle(.secondary)
             }
+            if !m.buildSteps.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(m.buildSteps.enumerated()), id: \.offset) { i, s in
+                        Text(s)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(i == m.buildSteps.count - 1 ? .primary : .secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                HStack(spacing: 6) {
+                    Text("Building in " + (Kit.path("build") as NSString).abbreviatingWithTildeInPath)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(Kit.path("build"))
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Kit.path("build"))])
+                    }
+                    .buttonStyle(.link).font(.caption)
+                }
+            }
             Text("You can use your Mac meanwhile. Keep 24mac open until setup finishes.")
                 .font(.callout).foregroundStyle(.secondary)
             Spacer()
@@ -1174,6 +1307,21 @@ struct ReadyView: View {
                 .disabled(m.gameRunning)
                 Spacer()
             }
+            if m.gameRunning {
+                HStack {
+                    Spacer()
+                    Button(role: .destructive) { m.stopGame() } label: {
+                        Label("Stop Game…", systemImage: "stop.circle")
+                    }
+                    .help("Closes NHL 24 if it doesn't respond. ⌘Q in the game is the normal way to quit.")
+                    Spacer()
+                }
+            } else if !m.lastSession.isEmpty {
+                Text(m.lastSession)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .multilineTextAlignment(.center)
+            }
             if let g = m.gameFolder ?? Kit.savedGameFolder {
                 Text("Game: " + (g as NSString).abbreviatingWithTildeInPath)
                     .font(.caption2).foregroundStyle(.tertiary)
@@ -1224,6 +1372,35 @@ struct ReadyView: View {
                 Button("Set Up Again…") { m.goToSetup() }.disabled(m.gameRunning)
             }
         }
+    }
+}
+
+struct PlayIntroView: View {
+    @EnvironmentObject var m: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Before you play", systemImage: "hand.wave").font(.title3.bold())
+            VStack(alignment: .leading, spacing: 8) {
+                Label("NHL 24 opens in its own window. Quit any time with ⌘Q.", systemImage: "command")
+                Label("If the game ever stops responding, click Stop Game in 24mac.", systemImage: "stop.circle")
+                Label("If the picture freezes for 10 seconds, 24mac closes the game by itself, so your Mac can't lock up.",
+                      systemImage: "shield.lefthalf.filled")
+                Label("The game sends nothing online. Your game folder is only read, never changed.", systemImage: "lock")
+                Label("Saves and settings are kept in the data folder next to 24mac.", systemImage: "externaldrive")
+                Label("The first games stutter a little while graphics are prepared; it gets smoother as you play.",
+                      systemImage: "speedometer")
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            HStack {
+                Button("Cancel") { m.showPlayIntro = false }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("OK, Let's Play") { m.playAfterIntro() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 520, height: 360)
     }
 }
 
@@ -1322,6 +1499,7 @@ struct TwentyFourMacApp: App {
         Window("24mac", id: "main") {
             ContentView().environmentObject(model)
                 .sheet(isPresented: $model.showChangelog) { ChangelogView().environmentObject(model) }
+                .sheet(isPresented: $model.showPlayIntro) { PlayIntroView().environmentObject(model) }
         }
         .windowResizability(.contentSize)
         .commands {

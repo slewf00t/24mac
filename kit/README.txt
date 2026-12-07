@@ -6,6 +6,8 @@ recompiler (PS4Recomp, https://github.com/wie-project/PS4Recomp, with NHL 24 fix
 No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
+New in 0.2.6: a setting to swap A/B and X/Y for Xbox-style controllers (Cmd+, in the game); saves and
+settings now live in the data folder next to 24mac (copied over on first launch).
 New in 0.2.5: the crowd wears team jerseys (no more all-black fans); new installs start in English
 again and new Franchise saves can be created again (both broke in 0.2.2); a Changelog button in 24mac.
 New in 0.2.4: no more white "snow" dots on hair, glass and netting; steadier memory in long

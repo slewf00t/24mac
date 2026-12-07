@@ -1422,6 +1422,143 @@ index 7b0a2cf..f48bb70 100644
              if (strncmp(name, "TROP_", 5) != 0) continue;
              const char *ext = name + 7;
              if (strncmp(ext, ".ESFM", 6) != 0 && strncmp(ext, ".SFM", 5) != 0) continue;
+diff --git a/pkg/runtime/core/ps4_settings_file.c b/pkg/runtime/core/ps4_settings_file.c
+index 4d5dfe6..d46c732 100644
+--- a/pkg/runtime/core/ps4_settings_file.c
++++ b/pkg/runtime/core/ps4_settings_file.c
+@@ -7,8 +7,8 @@
+ 
+ #define SETTINGS_FILE_MAX (64 * 1024)
+ 
+-static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration"};
+-#define NOWNED 5
++static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face"};
++#define NOWNED 6
+ 
+ static int owned_value(const Ps4SettingsFile *s, int k) {
+     switch (k) {
+@@ -16,7 +16,8 @@ static int owned_value(const Ps4SettingsFile *s, int k) {
+     case 1: return s->pro != 0;
+     case 2: return s->upscale != 0;
+     case 3: return s->hud != 0;
+-    default: return s->vibration != 0;
++    case 4: return s->vibration != 0;
++    default: return s->swap_face != 0;
+     }
+ }
+ 
+@@ -45,6 +46,7 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s) {
+         else if (!strcmp(key, "upscale")) s->upscale = v != 0;
+         else if (!strcmp(key, "hud")) s->hud = v != 0;
+         else if (!strcmp(key, "vibration")) s->vibration = v != 0;
++        else if (!strcmp(key, "swap_face")) s->swap_face = v != 0;
+         else if (!strcmp(key, "metal")) s->metal = (v == 3 || v == 4) ? v : 0;
+     }
+     fclose(f);
+diff --git a/pkg/runtime/core/ps4_settings_file.h b/pkg/runtime/core/ps4_settings_file.h
+index 6ecbd5c..624486b 100644
+--- a/pkg/runtime/core/ps4_settings_file.h
++++ b/pkg/runtime/core/ps4_settings_file.h
+@@ -15,6 +15,7 @@ typedef struct {
+     int upscale; // MetalFX upscaling, 0 or 1
+     int hud;     // Metal performance HUD, 0 or 1
+     int vibration; // controller rumble, 0 or 1
++    int swap_face; // NHL24/24mac: swap A/B and X/Y of Xbox-style controllers, 0 or 1
+     int metal;   // renderer backend 3 or 4; 0 when the file has none (automatic). Read only.
+ } Ps4SettingsFile;
+ 
+diff --git a/pkg/runtime/core/recomp_runtime.c b/pkg/runtime/core/recomp_runtime.c
+index a1248c3..cb7fdc4 100644
+--- a/pkg/runtime/core/recomp_runtime.c
++++ b/pkg/runtime/core/recomp_runtime.c
+@@ -689,6 +689,20 @@ GuestContext *recomp_init_runtime_file(const char *image_filename,
+   // the C build"; the eboot's first segment also starts at guest address 0 in some games.
+   // GPU windows never cover this range (ps4_gnm_guest_window.h), so Metal works either way.
+   const char *null_guard = getenv("PS4_NULL_GUARD");
++  // NHL24 FIX 21: guest [0, 0x10000) reads as zeros (default; PS4_NULL_ZERO=0 keeps the image there).
++  // The image maps its first segment at guest 0, so a near-NULL read (e.g. NHL24 0x18edc9b
++  // [NULL+8*i+0x50]) returned code bytes, which the game then used as a pointer; with zeros its
++  // own NULL checks take the "not found" path. NHL24 never reads [0, 0x10000) as data (all of it is
++  // code, and no RIP-relative or absolute operand of the eboot points there); its code runs lifted.
++  const char *null_zero = getenv("PS4_NULL_ZERO");
++  if (!(null_guard && null_guard[0] == '1') && !(null_zero && null_zero[0] == '0') && image_sz > 0) {
++    if (mmap(ctx->mem_base, 0x10000, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) !=
++        MAP_FAILED) {
++      fprintf(stderr, "[ps4-recomp] guest [0, 0x10000) reads as zeros (PS4_NULL_ZERO=0 to keep the image there)\n");
++    } else {
++      fprintf(stderr, "[ps4-recomp] PS4_NULL_ZERO: mmap failed: %s\n", strerror(errno));
++    }
++  }
+   if (null_guard && null_guard[0] == '1') {
+     if (mprotect(ctx->mem_base, 0x10000, PROT_NONE) == 0) {
+       fprintf(stderr, "[ps4-recomp] PS4_NULL_GUARD: guest [0, 0x10000) is PROT_NONE\n");
+@@ -2191,4 +2205,44 @@ void shim_module_start(GuestContext *ctx) {
+ void shim_module_stop(GuestContext *ctx) {
+     ctx->rax = 0;
+     SHIM_RETURN();
+-}
+\ No newline at end of file
++}
++
++// NHL24 fix 29: a non-fixed request with an address hint. The console kernel (FreeBSD mmap) takes the
++// first free range at or above the hint; recomp_vm_alloc_named_aligned instead takes the best fit low
++// in memory, which can land inside a range the game manages itself with fixed maps. Run crash8: a
++// 2 MiB reserve hinted at 0x1000000000 was placed at 0x190600000, the game's MAP_FIXED|NO_OVERWRITE
++// map at 0x1905f0000 then failed and Job threads called through NULL. Returns -1 when nothing fits
++// above the hint (the caller falls back to the old placement).
++uint64_t recomp_vm_alloc_above_hint(GuestContext *ctx, uint64_t hint, size_t size, size_t alignment, int prot,
++                                    int flags, const char *name) {
++  if (!ctx || size == 0 || hint == 0) return (uint64_t)-1;
++  if (alignment < 16384) alignment = 16384;
++  GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
++  const size_t aligned_size = (size + alignment - 1) & ~(alignment - 1);
++  // fix 29b: run crash9 crashed in the game's allocator (fn_0x8e30cf0) once such ranges sat above
++  // 0x1000000000 (2^36): it packs addresses in 36 bits. So instead of "at or above the hint", take the
++  // HIGHEST free range below the old preferred limit (PS4_VM_HINT_LIMIT, default 0x800000000 = 32 GiB):
++  // still far from the low ranges the game manages with fixed maps, inside the space it always used.
++  static uint64_t limit = 0;
++  if (!limit) {
++    const char *e = getenv("PS4_VM_HINT_LIMIT");
++    limit = e ? strtoull(e, NULL, 0) : 0x800000000ULL;
++  }
++  (void)hint;
++  for (int attempt = 0; attempt < 4; attempt++) {
++    uint64_t cand = (uint64_t)-1;
++    pthread_mutex_lock(&proc->vm_mutex);
++    for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
++      if (!e->is_free || e->addr >= limit) continue;
++      uint64_t end = e->addr + e->size < limit ? e->addr + e->size : limit;
++      if (end < e->addr + aligned_size) continue;
++      uint64_t a = (end - aligned_size) & ~(alignment - 1);
++      if (a >= e->addr && (cand == (uint64_t)-1 || a > cand)) cand = a;
++    }
++    pthread_mutex_unlock(&proc->vm_mutex);
++    if (cand == (uint64_t)-1) return (uint64_t)-1;
++    uint64_t r = recomp_vm_alloc_fixed(ctx, cand, aligned_size, prot, flags, name);
++    if (r != (uint64_t)-1) return r;
++  }
++  return (uint64_t)-1;
++}
+diff --git a/pkg/runtime/core/recomp_runtime.h b/pkg/runtime/core/recomp_runtime.h
+index 84984c7..f1e67dc 100644
+--- a/pkg/runtime/core/recomp_runtime.h
++++ b/pkg/runtime/core/recomp_runtime.h
+@@ -79,6 +79,7 @@ uint64_t recomp_vm_alloc(GuestContext *ctx, size_t size);
+ uint64_t recomp_vm_alloc_named(GuestContext *ctx, size_t size, int prot, int flags, const char *name);
+ uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size, size_t alignment, int prot, int flags, const char *name);
+ uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr, size_t size, int prot, int flags, const char *name);
++uint64_t recomp_vm_alloc_above_hint(GuestContext *ctx, uint64_t hint, size_t size, size_t alignment, int prot, int flags, const char *name);
+ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size);
+ bool recomp_vm_split_extent_at(GuestContext *proc, uint64_t at);
+ int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, bool committed);
+@@ -142,6 +143,7 @@ int ps4_host_setting_pro_mode(void);
+ int ps4_host_setting_upscale(void);
+ int ps4_host_setting_hud(void);
+ int ps4_host_setting_vibration(void); // rumble; read on every pad read
++int ps4_host_setting_swap_face(void); // NHL24/24mac: A<->B, X<->Y on controllers; read on every pad read
+ // The settings window as a sheet of the game window (NSWindow). Main thread only; closed runs on
+ // it once the window and the questions after it are gone. ps4_host_settings_available: false when
+ // PS4_NO_DIALOGS forbids the window.
 diff --git a/pkg/runtime/kernel/equeue/ps4_equeue.c b/pkg/runtime/kernel/equeue/ps4_equeue.c
 index c31639a..ecf3fc8 100644
 --- a/pkg/runtime/kernel/equeue/ps4_equeue.c
@@ -1512,1327 +1649,6 @@ index c31639a..ecf3fc8 100644
      queue_put(q);
      return found;
  }
-diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.h b/pkg/runtime/kernel/memory/ps4_direct_mem.h
-index 718f319..de12cac 100644
---- a/pkg/runtime/kernel/memory/ps4_direct_mem.h
-+++ b/pkg/runtime/kernel/memory/ps4_direct_mem.h
-@@ -106,6 +106,8 @@ int sceKernelMtypeprotect(GuestContext *ctx, const void *addr, size_t size, int
- int sceKernelConfiguredFlexibleMemorySize(GuestContext *ctx, uint64_t *sizeOut);
- size_t sceKernelAvailableFlexibleMemorySize(GuestContext *ctx);
- int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut);
-+int sceKernelBatchMap2(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut,
-+                       int flags);
- int sceKernelVirtualQuery(GuestContext *ctx, const void *addr, int flags, OrbisKernelVirtualQueryInfo *info, size_t infoSize);
- int sceKernelQueryMemoryProtection(GuestContext *ctx, const void *addr, void **start, void **end, int *prot);
- 
-@@ -123,6 +125,7 @@ void shim_sceKernelReleaseDirectMemory(GuestContext *ctx);
- void shim_sceKernelCheckedReleaseDirectMemory(GuestContext *ctx);
- void shim_sceKernelDirectMemoryQuery(GuestContext *ctx);
- void shim_sceKernelMapDirectMemory(GuestContext *ctx);
-+void shim_sceKernelMapDirectMemory2(GuestContext *ctx);
- void shim_sceKernelGetDirectMemorySize(GuestContext *ctx);
- void shim_sceKernelAvailableDirectMemorySize(GuestContext *ctx);
- void shim_sceKernelMapFlexibleMemory(GuestContext *ctx);
-@@ -132,6 +135,7 @@ void shim_sceKernelSetVirtualRangeName(GuestContext *ctx);
- void shim_sceKernelMprotect(GuestContext *ctx);
- void shim_sceKernelMtypeprotect(GuestContext *ctx);
- void shim_sceKernelBatchMap(GuestContext *ctx);
-+void shim_sceKernelBatchMap2(GuestContext *ctx);
- void shim_sceKernelConfiguredFlexibleMemorySize(GuestContext *ctx);
- void shim_sceKernelAvailableFlexibleMemorySize(GuestContext *ctx);
- void shim_sceKernelVirtualQuery(GuestContext *ctx);
-diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h
-index 26a6876..e25e1f0 100644
---- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h
-+++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h
-@@ -339,11 +339,14 @@ public:
-                                      MTLSize size, id<MTLTexture> dst, uint32_t slice, uint32_t level,
-                                      MTLOrigin origin) = 0;
-     // One RGBA32Uint texel holds one 16-byte BC block; Metal cannot blit between their formats.
-+    // NHL24: src_slice/dst_slice/staging_off for BC arrays (crowd clothing, one block target layer per layer)
-     void CopyPackedMipLevel(id<MTLTexture> blocks, id<MTLBuffer> staging, id<MTLTexture> dst,
--                            uint32_t level, MTLSize size) {
--        const uint64_t row = blocks.width * 16;
--        CopyTextureToBuffer(blocks, MTLSizeMake(blocks.width, blocks.height, 1), staging, row);
--        CopyBufferToTexture(staging, 0, row, 0, size, dst, 0, level, MTLOriginMake(0, 0, 0));
-+                            uint32_t level, MTLSize size, uint32_t src_slice = 0, uint32_t dst_slice = 0,
-+                            uint64_t staging_off = 0) {
-+        const uint64_t row = blocks.width * ((blocks.pixelFormat == MTLPixelFormatRG32Uint ||
-+                                                  blocks.pixelFormat == MTLPixelFormatRGBA16Uint) ? 8 : 16);
-+        CopyTextureToBuffer(blocks, MTLSizeMake(blocks.width, blocks.height, 1), staging, row, staging_off, src_slice);
-+        CopyBufferToTexture(staging, staging_off, row, 0, size, dst, dst_slice, level, MTLOriginMake(0, 0, 0));
-     }
- 
-     // ---- residency (thread-safe). Metal 3: bound resources are resident by themselves, these do
-diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
-index 74ef47d..3a1cba2 100644
---- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
-+++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
-@@ -1,3 +1,6 @@
-+#include <string>
-+#include <mutex>
-+#include <mach/mach_time.h>
- // SPDX-License-Identifier: GPL-2.0-or-later
- // PS4Recomp - the Metal 3 renderer backend (ps4_gnm_backend_metal3.h). Each method is the Metal 3
- // code of the renderer site named in its comment (ps4_gnm_draw.mm before the backend seam).
-@@ -86,6 +89,59 @@
-     return true;
- }
- 
-+
-+// PS4_GNM_HANG_REPORT_MS (debug): watch any command buffer (upload, side queue). Call before its
-+// commit. If it has not completed hang_ms after this call, log what Metal says about it.
-+void ps4gnm_watch_cb(id<MTLCommandBuffer> cb, const char* what) {
-+    static const long hang_ms = getenv("PS4_GNM_HANG_REPORT_MS") ? atol(getenv("PS4_GNM_HANG_REPORT_MS")) : 0;
-+    if (hang_ms <= 0 || !cb) return;
-+    auto done = std::make_shared<std::atomic<bool>>(false);
-+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) { done->store(true, std::memory_order_release); }];
-+    for (long k = 1; k <= 3; k++) {
-+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (hang_ms * k + 250) * NSEC_PER_MSEC),
-+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-+            if (done->load(std::memory_order_acquire)) return;
-+            static const char* names[] = {"NotEnqueued", "Enqueued", "Committed", "Scheduled", "Completed", "Error"};
-+            const MTLCommandBufferStatus st = cb.status;
-+            fprintf(stderr, "[gnm-hang] %s command buffer '%s' (queue '%s') not complete %.1f s after creation: Metal status %s; GPU %s\n",
-+                    what, cb.label ? cb.label.UTF8String : "?", cb.commandQueue.label ? cb.commandQueue.label.UTF8String : "?",
-+                    (hang_ms * k + 250) / 1000.0, st <= 5 ? names[st] : "?", cb.GPUStartTime > 0 ? "started" : "NEVER STARTED");
-+        });
-+    }
-+}
-+
-+
-+// PS4_GNM_HANG_REPORT_MS (debug): a progress marker on the main queue. After each main encoder
-+// the command buffer signals g_prog.ev with the next number, and the number's encoder label is
-+// kept; at a hang the event's value names the last finished encoder, and the next one is stuck.
-+namespace {
-+struct Progress {
-+    id<MTLSharedEvent> ev = nil;
-+    uint64_t n = 0;                       // encoder thread only
-+    std::mutex mu;
-+    static constexpr size_t kRing = 8192;
-+    std::string label[kRing];
-+};
-+Progress g_prog;
-+bool ProgressOn() {
-+    static const bool on = getenv("PS4_GNM_HANG_REPORT_MS") != nullptr;
-+    return on;
-+}
-+} // namespace
-+
-+void ps4gnm_progress_report(const char* why) {
-+    if (!ProgressOn() || !g_prog.ev) return;
-+    const uint64_t done = g_prog.ev.signaledValue;
-+    std::lock_guard<std::mutex> lk(g_prog.mu);
-+    const uint64_t last = g_prog.n;
-+    fprintf(stderr, "[gnm-progress] %s: GPU finished encoder #%llu of %llu encoded\n", why,
-+            (unsigned long long)done, (unsigned long long)last);
-+    for (uint64_t i = done > 2 ? done - 2 : 1; i <= done + 3 && i <= last; i++)
-+        fprintf(stderr, "[gnm-progress]   #%llu %s %s\n", (unsigned long long)i,
-+                g_prog.label[i % Progress::kRing].c_str(), i == done + 1 ? "<== STUCK HERE (first not finished)" :
-+                i <= done ? "(finished)" : "(waiting)");
-+}
-+
- // EnsureCmd / SampledTexture (S.upload_cmd): commandBuffer or commandBufferWithDescriptor with
- // MTLCommandBufferErrorOptionEncoderExecutionStatus; the upload command buffer logs its failure.
- void Metal3Backend::BeginCmd(GnmCmdTarget t, NSString* label, bool encoder_status) {
-@@ -119,6 +175,7 @@
-         UseTarget(prev);
-     }
-     FinishTimes(u, u.cmd);
-+    ps4gnm_watch_cb(u.cmd, "upload");
-     [u.cmd commit];
-     u.cmd = nil;
-     commits_.fetch_add(1, std::memory_order_relaxed);
-@@ -155,6 +212,35 @@
-     std::shared_ptr<std::atomic<uint64_t>> handled = handled_[queue];
-     std::shared_ptr<Finished> finished = finished_;
-     main_commits_++;
-+    // PS4_GNM_HANG_REPORT_MS (debug): for a command buffer whose completion was not handled in
-+    // time, say what Metal itself thinks: never started (waiting behind something), running, or
-+    // done with its completion handler stuck (a CPU-side deadlock).
-+    static const long hang_ms = getenv("PS4_GNM_HANG_REPORT_MS") ? atol(getenv("PS4_GNM_HANG_REPORT_MS")) : 0;
-+    if (hang_ms > 0) {
-+        // same clock as GPUStartTime (mach absolute time in seconds)
-+        static const auto host_s = [] {
-+            mach_timebase_info_data_t tb;
-+            mach_timebase_info(&tb);
-+            return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9;
-+        };
-+        const double commit_t = host_s();
-+        for (long k = 1; k <= 3; k++) {
-+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (hang_ms * k + 250) * NSEC_PER_MSEC),
-+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-+                if (handled->load(std::memory_order_acquire) >= seq) return;
-+                const MTLCommandBufferStatus st = cb.status;
-+                static const char* names[] = {"NotEnqueued", "Enqueued", "Committed", "Scheduled", "Completed", "Error"};
-+                const double now = host_s();
-+                const double gs = cb.GPUStartTime, ge = cb.GPUEndTime;
-+                fprintf(stderr, "[gnm-hang] queue %d seq %llu '%s' %.1f s after commit: Metal status %s; GPU %s "
-+                        "(started %.2f s ago, ended %s); handled seq %llu\n", queue, (unsigned long long)seq,
-+                        cb.label ? cb.label.UTF8String : "?", now - commit_t, st <= 5 ? names[st] : "?",
-+                        gs > 0 ? "started" : "NEVER STARTED", gs > 0 ? now - gs : 0.0, ge > 0 ? "yes" : "no",
-+                        (unsigned long long)handled->load());
-+                if (k == 1) ps4gnm_progress_report("main queue hang");
-+            });
-+        }
-+    }
-     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
-         uint64_t h = handled->load(std::memory_order_relaxed);
-         while (h < seq && !handled->compare_exchange_weak(h, seq, std::memory_order_release)) {
-@@ -282,9 +368,24 @@ static MTLStoreAction StoreOf(GnmStore s) {
-         x.fence = 0;
-     }
-     x.waited.clear();
-+    const bool had = x.renc || x.cenc || x.blit;
-+    NSString* lbl = x.renc ? x.renc.label : x.cenc ? x.cenc.label : x.blit ? x.blit.label : nil;
-+    const char* kind = x.renc ? "render" : x.cenc ? "compute" : "blit";
-     if (x.renc) [x.renc endEncoding], x.renc = nil;
-     if (x.cenc) [x.cenc endEncoding], x.cenc = nil;
-     if (x.blit) [x.blit endEncoding], x.blit = nil;
-+    if (had && ProgressOn() && cur_ == GnmCmdTarget::Main && x.cmd) {
-+        if (!g_prog.ev) g_prog.ev = [queue_.device newSharedEvent];
-+        const uint64_t v = ++g_prog.n;
-+        {
-+            std::lock_guard<std::mutex> lk(g_prog.mu);
-+            char b[256];
-+            snprintf(b, sizeof(b), "%s encoder '%s' in '%s'", kind, lbl ? lbl.UTF8String : "unlabelled",
-+                     x.cmd.label ? x.cmd.label.UTF8String : "?");
-+            g_prog.label[v % Progress::kRing] = b;
-+        }
-+        [x.cmd encodeSignalEvent:g_prog.ev value:v];
-+    }
-     NoteEncoderEnded();
- }
- 
-diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
-index bacb1b1..159ecab 100644
---- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
-+++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
-@@ -6,7 +6,9 @@
- // loop iterations; a loop that finds it used up is left, and the shader is named in the log.
- #pragma once
- 
-+#include <ctype.h>
- #include <stdint.h>
-+#include <stdlib.h>
- #include <stdio.h>
- 
- #include <string>
-@@ -16,7 +18,9 @@ namespace ps4gnm {
- 
- // shortcut: one fixed budget per invocation, far above what the shaders seen so far need; a title
- // that legitimately loops longer needs PS4_GNM_LOOP_BUDGET (0: no budget).
--constexpr uint32_t kShaderLoopBudget = 1u << 16;
-+// NHL24 goal3: 1<<16 let PS 0xf1bc8000 (loop count from a garbage cb dword at goal celebrations) run
-+// 1080p x 65536 steps = a 9 s GPU hang; 1024 keeps such a frame short. 0 via env = no budget.
-+constexpr uint32_t kShaderLoopBudget = 1024;
- 
- // msl (as SPIRV-Cross writes it: braces on their own lines) with the budget added to every loop.
- // log: also report an exhausted budget with os_log (compile with enableLogging). Loops with a
-@@ -43,14 +47,8 @@ inline std::string AddLoopBudget(const std::string& msl, uint32_t budget, bool l
-     std::vector<std::string> add(lines.size()); // appended after line i
-     std::vector<std::string> before(lines.size());
-     unsigned loops = 0; // numbered in source order, to name the one that ran out
--    size_t function_open = 0; // the "{" in column 0 of the current top-level block
--    bool declared[2] = {};
-     for (size_t i = 0; i + 1 < lines.size(); ++i) {
--        if (lines[i] == "{") {
--            function_open = i;
--            declared[0] = declared[1] = false;
--            continue;
--        }
-+        if (lines[i] == "{") continue;
-         const std::string head = code(i);
-         if (head != "do" && head.rfind("for (", 0) != 0 && head.rfind("while (", 0) != 0) continue;
-         if (code(i + 1) != "{") continue; // the "while (...);" closing a do loop
-@@ -63,12 +61,30 @@ inline std::string AddLoopBudget(const std::string& msl, uint32_t budget, bool l
-             if (lines[end].find("threadgroup_barrier(") != std::string::npos) sync = true;
-             if (code(end).rfind("switch (", 0) == 0) has_switch = true;
-         }
--        const std::string var = sync ? "ps4SyncBudget" : "ps4LoopBudget";
--        if (!declared[sync]) {
--            add[function_open] += "    uint " + var + " = " + std::to_string(budget) + "u;\n";
--            declared[sync] = true;
--        }
-+        // NHL24 fix 34: one counter PER LOOP, set when the loop is entered. With one counter per
-+        // invocation (before), fix 19's budget of 1024 was shared by all loops of a shader: lighting
-+        // and hair shaders with several (nested) loops legitimately need more in total, so their
-+        // later loops were skipped and the pixel came out as garbage (NaN "snow" dots, mem33:
-+        // 26 shaders logged "exhausted"). A runaway loop is still cut after `budget` steps.
-         const unsigned loop = loops++;
-+        const std::string var = std::string(sync ? "ps4SyncBudget" : "ps4LoopBudget") + std::to_string(loop);
-+        // A loop whose first test is against a literal ("if (!(_163 < 4096u))", e.g. a 4096-sample
-+        // lighting LUT) runs exactly that often: it gets that many steps, so it is never cut short.
-+        uint32_t steps = budget;
-+        for (size_t k = i + 2; k < end && k < i + 5; ++k) {
-+            const std::string c = code(k);
-+            if (c.rfind("if (!(", 0) != 0) continue;
-+            const size_t lt = c.find(" < ");
-+            if (lt == std::string::npos) break;
-+            size_t d = lt + 3, n = 0;
-+            while (d + n < c.size() && isdigit((unsigned char)c[d + n])) ++n;
-+            if (n && n <= 9 && c.compare(d + n, 4, "u))") == 0) {
-+                const unsigned long lit = strtoul(c.substr(d, n).c_str(), nullptr, 10);
-+                if (lit + 2 > steps && lit <= (1u << 20)) steps = (uint32_t)lit + 2;
-+            }
-+            break;
-+        }
-+        before[i] += "uint " + var + " = " + std::to_string(steps) + "u;\n";
-         std::string check = "if (" + var + " <= 1u) { ";
-         if (log) {
-             char msg[112];
-diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
-index 3a41ebd..e2cac13 100644
---- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
-+++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
-@@ -291,6 +291,16 @@ static bool PendingLabelValue(uint64_t addr, int queue, uint32_t *out, int *ring
-     return true;
- }
- 
-+// PS4_GFX_WAIT_TRACE: GPU writes of the 0xcafebabe marker NHL 24 (Frostbite) waits on.
-+static void TraceMarkerWrite(const char *kind, uint64_t addr, uint32_t v) {
-+    static int trace = -1;
-+    if (trace < 0) trace = getenv("PS4_GFX_WAIT_TRACE") != NULL;
-+    static std::atomic<uint64_t> n{0};
-+    if (trace && v == 0xcafebabeu && n.fetch_add(1) < 200)
-+        fprintf(stderr, "[gfx-mark] %s queue=%d ring=%d addr=0x%llx\n", kind, t_cp_queue, t_cp_ring,
-+                (unsigned long long)addr);
-+}
-+
- static void HandleEventWriteEop(GuestContext *ctx, const uint32_t *p, uint32_t payload_dw, uint32_t irq_id) {
-     if (payload_dw < 4) return;
-     const uint64_t addr = (uint64_t)p[1] | ((uint64_t)(p[2] & 0xFFFFu) << 32);
-@@ -298,6 +308,7 @@ static void HandleEventWriteEop(GuestContext *ctx, const uint32_t *p, uint32_t p
-     const uint32_t data_sel = (p[2] >> 29) & 0x7u;
-     const uint32_t data_lo = p[3];
-     const uint32_t data_hi = payload_dw >= 5 ? p[4] : 0;
-+    TraceMarkerWrite("EOP", addr, data_lo);
- 
-     // End of pipe: performed when all GPU work submitted before it has completed.
-     const int queue = CpQueue();
-@@ -330,6 +341,7 @@ static void HandleReleaseMem(GuestContext *ctx, const uint32_t *p, uint32_t payl
-     const uint64_t addr = (uint64_t)p[2] | ((uint64_t)p[3] << 32);
-     const uint32_t data_lo = p[4];
-     const uint32_t data_hi = payload_dw >= 6 ? p[5] : 0;
-+    TraceMarkerWrite("RELEASE_MEM", addr, data_lo);
- 
-     const int queue = CpQueue();
-     NoteGpuFenceData(ctx, addr, data_sel);
-@@ -359,6 +371,7 @@ static void HandleEventWriteEos(GuestContext *ctx, const uint32_t *p, uint32_t p
-     if (command == 2) {
-         const uint32_t lo = p[3];
-         const uint32_t hi = payload_dw >= 5 ? p[4] : 0;
-+        TraceMarkerWrite("EOS", addr, lo);
-         const uint32_t sel = payload_dw >= 5 ? kDataSel64 : kDataSel32;
-         const int queue = CpQueue();
-         NoteGpuFenceData(ctx, addr, sel);
-@@ -406,6 +419,7 @@ static void HandleWriteData(GuestContext *ctx, const uint32_t *p, uint32_t paylo
-     }
-     const uint64_t dst_addr = (uint64_t)p[1] | ((uint64_t)p[2] << 32);
-     const uint32_t ndw = payload_dw - 3;
-+    if (ndw) TraceMarkerWrite("WRITE_DATA", dst_addr, p[3]);
-     if (ndw == 0) return;
-     // A label (EOP / RELEASE_MEM / EOS) of this queue that is still pending writes its value when the
-     // GPU work before it completes. A WRITE_DATA that follows it in the ring (the guest signals a
-@@ -668,6 +682,19 @@ static void HandleDmaData(GuestContext *ctx, const uint32_t *p, uint32_t payload
- static int g_gnm_stats = -1;
- static std::atomic<uint64_t> g_gnm_hist[256];
- 
-+// Predication diagnostics (NHL 24 GPU hang): the runtime ignores SET_PREDICATION (0x20) and the
-+// type-3 header's predicate bit; log the first ones seen so a run shows whether a game uses them.
-+static void NotePredication(const char *queue, uint32_t header, const uint32_t *payload, uint32_t payload_dw) {
-+    const uint32_t opcode = (header >> 8) & 0xFF;
-+    if (opcode != 0x20 && !(header & 1)) return;
-+    static std::atomic<int> n{0};
-+    const int k = n.fetch_add(1, std::memory_order_relaxed);
-+    if (k < 20 || (k & (k - 1)) == 0)
-+        fprintf(stderr, "[ps4-gnm] predication #%d (%s): op 0x%02x pred-bit %u payload %08x %08x %08x\n", k + 1, queue,
-+                opcode, header & 1, payload_dw > 0 ? payload[0] : 0, payload_dw > 1 ? payload[1] : 0,
-+                payload_dw > 2 ? payload[2] : 0);
-+}
-+
- static void EnsureRegDefaults() {
-     static std::once_flag s_regs_init;
-     std::call_once(s_regs_init, []() {
-@@ -766,6 +793,10 @@ static void DumpShadersForDraw(GuestContext *ctx, const char *draw, bool compute
-     bool Done() const { return stack.empty(); }
- };
- 
-+// A type-3 NOP whose count field is 0x3FFF (0xffff1000, Mesa's PKT3_NOP_PAD) is a one-dword
-+// filler: the CP skips just the header. Frostbite pads compute rings with it before each IB.
-+static inline bool IsNopPad(uint32_t header) { return header == 0xffff1000u; }
-+
- static std::atomic<bool> s_logged_ce{false};
- 
- // Runs the CE until it blocks on WAIT_ON_DE_COUNTER_DIFF (unless `force`) or finishes.
-@@ -779,7 +810,7 @@ static bool RunCe(GuestContext *ctx, CeState &ce, bool force) {
-             continue;
-         }
-         const uint32_t header = f.words[f.pc];
--        if ((header >> 30) != 3) {
-+        if ((header >> 30) != 3 || IsNopPad(header)) {
-             f.pc++;
-             continue;
-         }
-@@ -960,6 +991,7 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
-             if (pc + 4 <= dcb_dw) {
-                 const uint64_t addr = (uint64_t)dcb_words[pc + 1] | ((uint64_t)dcb_words[pc + 2] << 32);
-                 const uint32_t val = dcb_words[pc + 3];
-+                TraceMarkerWrite("ABCDEF", addr, val);
-                 WriteFenceData(ctx, addr, kDataSel32, val, 0);
-             }
-             if (is_eop) {
-@@ -971,6 +1003,10 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
-         }
-         uint32_t type = (header >> 30) & 0x3;
- 
-+        if (IsNopPad(header)) {
-+            st.frames.back().pc = pc + 1;
-+            continue;
-+        }
-         if (type == 3) {
-             uint32_t opcode = (header >> 8) & 0xFF;
-             uint32_t payload_dw = ((header >> 16) & 0x3FFF) + 1;
-@@ -982,6 +1018,22 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
- 
-             // PS4_GNM_STATS=1: histogram of type-3 opcodes, printed every 600 submits.
-             if (g_gnm_stats) g_gnm_hist[opcode]++;
-+            NotePredication("gfx", header, payload, payload_dw);
-+            {
-+                static int s_tr = -1, s_n = 0;
-+                if (s_tr < 0) { const char *e = getenv("PS4_GFX_WAIT_TRACE"); s_tr = (e && *e && *e != '0'); }
-+                if (s_tr && s_n < 300) {
-+                    for (uint32_t i = 0; i < payload_dw && i < 16; i++) {
-+                        if (payload[i] == 0xcafebabeu) {
-+                            s_n++;
-+                            fprintf(stderr, "[gfx-cafe] depth=%d pc=%u op=0x%02x n=%u:", depth, pc, opcode, payload_dw);
-+                            for (uint32_t k = 0; k < payload_dw && k < 8; k++) fprintf(stderr, " %08x", payload[k]);
-+                            fprintf(stderr, "\n");
-+                            break;
-+                        }
-+                    }
-+                }
-+            }
- 
-             switch (opcode) {
-             case PM4_OP_SET_CONFIG_REG: ApplySetReg(0x2000, payload, payload_dw); break;
-@@ -1269,7 +1321,7 @@ explicit QueueScope(int ring) {
-             pk.step = header ? (((header >> 16) & 0x3FFF) + 2) : 1;
-             return;
-         }
--        if (type != 3) {
-+        if (type != 3 || IsNopPad(header)) {
-             pk.step = 1;
-             return;
-         }
-@@ -1278,6 +1330,18 @@ explicit QueueScope(int ring) {
-         if (f.pc + 1 + payload_dw > f.dw) return; // truncated: step 0 drops the rest
-         const uint32_t *payload = &f.words[f.pc + 1];
-         pk.step = 1 + payload_dw;
-+        NotePredication("compute", header, payload, payload_dw);
-+        {
-+            static int s_trace = -1;
-+            static std::atomic<int> s_n{0};
-+            if (s_trace < 0) { const char *e = getenv("PS4_GFX_WAIT_TRACE"); s_trace = (e && *e && *e != '0'); }
-+            if (s_trace && s_n.fetch_add(1) < 3000) {
-+                fprintf(stderr, "[cq-pkt] slot=%u depth=%d pc=%u op=0x%02x n=%u p0=%08x p1=%08x p2=%08x p3=%08x p4=%08x\n",
-+                        slot, depth, f.pc, opcode, payload_dw, payload_dw > 0 ? payload[0] : 0,
-+                        payload_dw > 1 ? payload[1] : 0, payload_dw > 2 ? payload[2] : 0,
-+                        payload_dw > 3 ? payload[3] : 0, payload_dw > 4 ? payload[4] : 0);
-+            }
-+        }
-         switch (opcode) {
-         case PM4_OP_RELEASE_MEM:
-             if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueCompute);
-@@ -1520,6 +1584,40 @@ static void RunGfxQueue(bool force) {
-                 g_gfx.suspends++;
-                 const GfxStream::Frame &wf = g_gfx.cur.frames.back();
-                 g_gfx.flip_wait = ps4_videoout_is_flip_label(WaitPollAddress(&wf.words[wf.pc]));
-+                {
-+                    static int trace = -1;
-+                    if (trace < 0) trace = getenv("PS4_GFX_WAIT_TRACE") != NULL;
-+                    static uint64_t traced = 0;
-+                    // the last waited addresses: report the ones written later (by the CPU or anything)
-+                    static uint64_t recent_addr[32], recent_t[32];
-+                    static uint32_t recent_ref[32];
-+                    static unsigned recent_n = 0;
-+                    if (trace && ctx) {
-+                        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-+                        for (unsigned i = 0; i < 32; i++) {
-+                            const uint64_t ra = recent_addr[i];
-+                            if (!ra || ra + 4 > ctx->mem_size) continue;
-+                            if (*(uint32_t *)(ctx->mem_base + ra) == recent_ref[i]) {
-+                                fprintf(stderr, "[gfx-late] addr=0x%llx reached 0x%x %.1f ms after the wait began\n",
-+                                        (unsigned long long)ra, recent_ref[i], (now - recent_t[i]) / 1e6);
-+                                recent_addr[i] = 0;
-+                            }
-+                        }
-+                        const uint32_t *w0 = &wf.words[wf.pc];
-+                        const unsigned k = recent_n++ % 32;
-+                        recent_addr[k] = WaitPollAddress(w0);
-+                        recent_ref[k] = w0[4];
-+                        recent_t[k] = now;
-+                    }
-+                    if (trace && traced++ < 200) {
-+                        const uint32_t *w = &wf.words[wf.pc];
-+                        const uint64_t a = WaitPollAddress(w);
-+                        const uint32_t cur = (a && ctx && a + 4 <= ctx->mem_size) ? *(uint32_t *)(ctx->mem_base + a) : 0xdeadbeefu;
-+                        fprintf(stderr, "[gfx-wait] #%llu ctl=0x%x addr=0x%llx ref=0x%x mask=0x%x cur=0x%x flip=%d\n",
-+                                (unsigned long long)g_gfx.suspends, w[1], (unsigned long long)a, w[4], w[5], cur,
-+                                (int)g_gfx.flip_wait);
-+                    }
-+                }
-                 // Stored for every new suspension: a resume after a release does not clear it.
-                 g_flip_wait_suspended.store(g_gfx.flip_wait, std::memory_order_release);
-                 if (g_gfx.flip_wait)
-diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
-index 6520b00..2c80314 100644
---- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
-+++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
-@@ -939,6 +939,7 @@ public:
-     // Find a BC mip chain produced as one RGBA32Uint target per level (one texel per block).
-     uint32_t FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
-                                   uint64_t* addrs = nullptr) const;
-+    mutable std::unordered_set<uint64_t> logged_packed_; // PS4_GNM_LOG_PACKED, once per address
-     // Version of a GPU-owned color surface for derived copies; zero means it cannot be reused.
-     std::pair<uint64_t, uint64_t> ColorTargetVersion(uint64_t address, id<MTLTexture> tex) const;
-     id<MTLTexture> FindDepthTarget(uint64_t address) const;
-@@ -1193,6 +1194,11 @@ private:
- };
- #endif
- 
-+// NHL24 diag2: Metal aborts (failed assertion) on a texture view whose pixel size differs from
-+// its texture's (RGBA16Uint -> RGBA8Unorm). False only for two known uncompressed color formats of
-+// different sizes; logs the first refusals. Callers get nil instead of a view.
-+bool GnmViewFormatOk(id<MTLTexture> t, MTLPixelFormat view_fmt);
-+
- } // namespace ps4gnm
- 
- #endif // PS4_GNM_RESOURCES_H
-diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
-index fcc3869..9935aed 100644
---- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
-+++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
-@@ -28,6 +28,7 @@
- #include <algorithm>
- 
- namespace ps4gnm {
-+void ps4gnm_watch_cb(id<MTLCommandBuffer> cb, const char* what); // ps4_gnm_backend_metal3.mm
- 
- namespace {
- // The texture cache lock; time spent waiting for it goes to the long-frame breakdown (texlock).
-@@ -1986,7 +1987,7 @@ fragment float4 probe_fs(V v [[stage_in]], texture2d<float> t [[texture(0)]], sa
-         rp.colorAttachments[0].texture = rt;
-         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
--        id<MTLCommandBuffer> cb = [q commandBuffer];
-+        id<MTLCommandBuffer> cb = [q commandBuffer]; ps4gnm_watch_cb(cb, "side");
-         id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
-         [re setRenderPipelineState:pso];
-         [re setFragmentTexture:tex atIndex:0];
-@@ -3449,7 +3450,7 @@ bool VisiblePrefixCovered(uint64_t bytes) {
- 
- void TextureCache::DrainQueueLocked() {
-     if (!queue_) return;
--    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-+    id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
-     [cb commit];
-     [cb waitUntilCompleted];
- }
-@@ -3661,7 +3662,7 @@ static uint64_t HashGuestPage(const uint8_t* p, uint64_t n) {
-         if (!queue_) return false;
-         priv_stg = [device_ newBufferWithBytes:upload length:upload_size options:MTLResourceStorageModeShared];
-         if (!priv_stg) return false;
--        priv_cb = [queue_ commandBuffer];
-+        priv_cb = [queue_ commandBuffer]; ps4gnm_watch_cb(priv_cb, "side");
-         priv_bl = [priv_cb blitCommandEncoder];
-         if (!priv_bl) return false;
-     }
-@@ -3818,6 +3819,51 @@ static uint32_t MaxMips(uint32_t w, uint32_t h, uint32_t d) {
-     return false;
- }
- 
-+// Bits per pixel of uncompressed color formats; 0 = other (compressed, depth, packed video...).
-+static uint32_t ColorFormatBits(MTLPixelFormat f) {
-+    switch (f) {
-+    case MTLPixelFormatA8Unorm: case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Unorm_sRGB:
-+    case MTLPixelFormatR8Snorm: case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint:
-+        return 8;
-+    case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Snorm: case MTLPixelFormatR16Uint:
-+    case MTLPixelFormatR16Sint: case MTLPixelFormatR16Float: case MTLPixelFormatRG8Unorm:
-+    case MTLPixelFormatRG8Unorm_sRGB: case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG8Uint:
-+    case MTLPixelFormatRG8Sint: case MTLPixelFormatB5G6R5Unorm: case MTLPixelFormatA1BGR5Unorm:
-+    case MTLPixelFormatABGR4Unorm: case MTLPixelFormatBGR5A1Unorm:
-+        return 16;
-+    case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: case MTLPixelFormatR32Float:
-+    case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm: case MTLPixelFormatRG16Uint:
-+    case MTLPixelFormatRG16Sint: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA8Unorm:
-+    case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatRGBA8Snorm: case MTLPixelFormatRGBA8Uint:
-+    case MTLPixelFormatRGBA8Sint: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
-+    case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRG11B10Float:
-+    case MTLPixelFormatRGB9E5Float: case MTLPixelFormatBGR10A2Unorm:
-+        return 32;
-+    case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float:
-+    case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Uint:
-+    case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float:
-+        return 64;
-+    case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Float:
-+        return 128;
-+    default:
-+        return 0;
-+    }
-+}
-+
-+bool GnmViewFormatOk(id<MTLTexture> t, MTLPixelFormat view_fmt) {
-+    if (!t) return false;
-+    const MTLPixelFormat base = t.pixelFormat;
-+    if (base == view_fmt) return true;
-+    const uint32_t a = ColorFormatBits(base), b = ColorFormatBits(view_fmt);
-+    if (!a || !b || a == b) return true; // unknown pairs: unchanged behaviour
-+    static std::atomic<uint32_t> refused{0};
-+    const uint32_t n = ++refused;
-+    if (n <= 20 || (n & (n - 1)) == 0)
-+        fprintf(stderr, "[gnm-view] refused texture view #%u: format %u (%u bits) as %u (%u bits), %lux%lu\n", n,
-+                (unsigned)base, a, (unsigned)view_fmt, b, (unsigned long)t.width, (unsigned long)t.height);
-+    return false;
-+}
-+
- static MTLPixelFormat SrgbTwinFormat(MTLPixelFormat f) {
-     switch (f) {
-     case MTLPixelFormatR8Unorm: return MTLPixelFormatR8Unorm_sRGB;
-@@ -3874,7 +3920,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-     if (copy_hook_.preserve) {
-         copy_hook_.preserve(copy_hook_.ctx, e->tex, t, sz);
-     } else if (queue_) {
--        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-+        id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
-         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-         [bl copyFromTexture:e->tex toTexture:t];
-         [bl endEncoding];
-@@ -3972,13 +4018,13 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-     });
-     if (!v || v->write_order <= e->write_order) return;
-     id<MTLTexture> src = v->tex;
--    if (src.pixelFormat != e->tex.pixelFormat) src = [src newTextureViewWithPixelFormat:e->tex.pixelFormat];
-+    if (src.pixelFormat != e->tex.pixelFormat) src = !GnmViewFormatOk(src, (MTLPixelFormat)(e->tex.pixelFormat)) ? nil : [src newTextureViewWithPixelFormat:e->tex.pixelFormat];
-     if (!src) return;
-     const uint32_t layers = (uint32_t)std::min<NSUInteger>(src.depth, e->tex.arrayLength);
-     if (copy_hook_.volume_to_layers) {
-         copy_hook_.volume_to_layers(copy_hook_.ctx, src, e->tex, layers);
-     } else {
--        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-+        id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
-         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-         for (uint32_t z = 0; z < layers; ++z)
-             [bl copyFromTexture:src
-@@ -4008,7 +4054,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-     id<MTLTexture> volume = GetStorageTexture(img);
-     if (!volume || volume.textureType != MTLTextureType3D) return;
-     TimedLock lk(mutex_);
--    if (volume.pixelFormat != layers.pixelFormat) layers = [layers newTextureViewWithPixelFormat:volume.pixelFormat];
-+    if (volume.pixelFormat != layers.pixelFormat) layers = !GnmViewFormatOk(layers, (MTLPixelFormat)(volume.pixelFormat)) ? nil : [layers newTextureViewWithPixelFormat:volume.pixelFormat];
-     if (layers) CopyLayersToVolumeLocked(layers, volume);
- }
- 
-@@ -4017,7 +4063,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-         copy_hook_.layers_to_volume(copy_hook_.ctx, layers, volume);
-         return;
-     }
--    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-+    id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
-     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-     for (uint32_t z = 0; z < volume.depth; ++z)
-         [bl copyFromTexture:layers
-@@ -4100,7 +4146,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-                              ((uint32_t)img.view_swizzle.a << 28);
-         if (!e->volume_view || e->volume_key != key) {
-             RetireLocked(e->volume_view);
--            e->volume_view = [e->volume newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
-+            e->volume_view = !GnmViewFormatOk(e->volume, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [e->volume newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
-                                                           textureType:MTLTextureType3D
-                                                                levels:NSMakeRange(0, 1)
-                                                                slices:NSMakeRange(0, 1)
-@@ -4203,7 +4249,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-                     UpgradeEntryUsageLocked(e, MTLTextureUsagePixelFormatView);
-                 }
-                 ReleaseTextureLocked(AliasCopy(e)); // a copy this view replaces
--                e->alias = [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
-+                e->alias = !GnmViewFormatOk(e->tex, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
-                                                      textureType:(MTLTextureType)img.mtl_texture_type
-                                                           levels:NSMakeRange(0, alias_levels)
-                                                           slices:NSMakeRange(first_slice, alias_slices)
-@@ -4229,7 +4275,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-             if (copy_hook_.copy) {
-                 copy_hook_.copy(copy_hook_.ctx, e->tex, copy, sz);
-             } else {
--                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-+                id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
-                 id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-                 [bl copyFromTexture:e->tex
-                         sourceSlice:0
-@@ -4248,7 +4294,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-                 if (copy_hook_.copy) {
-                     copy_hook_.copy(copy_hook_.ctx, prefix->tex, copy, psz);
-                 } else {
--                    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-+                    id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
-                     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-                     [bl copyFromTexture:prefix->tex
-                             sourceSlice:0
-@@ -4267,7 +4313,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-             e->alias_prefix = prefix_tex;
-             e->alias_prefix_generation = prefix ? prefix->generation : ~0ull;
-             ReleaseTextureLocked(AliasCopy(e)); // the copy this one replaces
--            e->alias = [copy newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
-+            e->alias = !GnmViewFormatOk(copy, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [copy newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
-                                                textureType:MTLTextureType2D
-                                                     levels:NSMakeRange(0, 1)
-                                                     slices:NSMakeRange(0, 1)
-@@ -4482,7 +4528,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-             id<MTLTexture> attachment = e->tex;
-             if (twin) {
-                 if (!e->color_twin)
--                    e->color_twin = [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)cb.mtl_format];
-+                    e->color_twin = !GnmViewFormatOk(e->tex, (MTLPixelFormat)((MTLPixelFormat)cb.mtl_format)) ? nil : [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)cb.mtl_format];
-                 if (!e->color_twin) return nil;
-                 attachment = e->color_twin;
-             }
-@@ -4766,21 +4812,62 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-     return levels;
- }
- 
-+// NHL24 fix 35: a block target's width/height for a level of `want` blocks: exact, or for arrays a
-+// target padded up to 4 blocks when the level has fewer
-+static bool BlockDimOk(uint32_t have, uint32_t want, bool padded_ok) {
-+    return have == want || (padded_ok && want < 4 && have >= want && have <= 4);
-+}
-+
- uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
-                                             uint64_t* addrs) const {
--    if (!img.pixel.compressed || img.pixel.bytes_per_block != 16 || img.mtl_texture_type != MTLTextureType2D ||
--        img.num_samples != 1 || img.tile_mode != TileMode::Thin1DThin || !HintNear(img.address, 1))
-+    // PS4Recomp/NHL 24: 8-byte blocks (BC1/BC4 written as RG32Uint) and tiled layouts too: the gear
-+    // and crowd textures are compressed on the GPU at load (2D-thin BC1). PS4_GNM_NO_PACKED_EXT=1: the
-+    // original RGBA32Uint/Thin1DThin-only rule.
-+    static const bool ext = !getenv("PS4_GNM_NO_PACKED_EXT");
-+    static const bool log_packed = getenv("PS4_GNM_LOG_PACKED") != nullptr;
-+    const uint32_t bpb = img.pixel.bytes_per_block;
-+    const MTLPixelFormat block_fmt = bpb == 8 ? MTLPixelFormatRG32Uint : MTLPixelFormatRGBA32Uint;
-+    // NHL 24 writes BC1 blocks as 16_16_16_16 Uint (RGBA16Uint): any 8-byte uint texel holds a block
-+    const auto is_block_fmt = [&](uint32_t f) {
-+        return f == (uint32_t)block_fmt || (ext && bpb == 8 && f == (uint32_t)MTLPixelFormatRGBA16Uint);
-+    };
-+    // NHL24 fix 35: 2D arrays too (the crowd clothing: BC1 arrays of 3-4 layers, one block target per mip
-+    // holding every layer). PS4_GNM_NO_PACKED_ARRAY=1: 2D only.
-+    static const bool arrays = ext && !getenv("PS4_GNM_NO_PACKED_ARRAY");
-+    const bool is_array = img.mtl_texture_type == MTLTextureType2DArray;
-+    if (!img.pixel.compressed || (bpb != 16 && !(ext && bpb == 8)) ||
-+        !(img.mtl_texture_type == MTLTextureType2D || (arrays && is_array)) ||
-+        img.num_samples != 1 || (!ext && img.tile_mode != TileMode::Thin1DThin))
-         return 0;
-+    const uint32_t want_layers = is_array ? std::max(1u, img.num_layers) : 1u;
-+    if (!HintNear(img.address, 1)) {
-+        if (log_packed) {
-+            TimedLock lk(mutex_);
-+            if (logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
-+                fprintf(stderr, "[gnm-packed] 0x%llx %ux%u bc%u tile %u: no GPU surface near\n",
-+                        (unsigned long long)img.address, img.width, img.height, bpb, (uint32_t)img.tile_mode);
-+        }
-+        return 0;
-+    }
-     TimedLock lk(mutex_);
-     const auto latest = [&](uint64_t address) {
-         return LastWrittenLocked(address, Entry::Color, [](const Entry*) { return true; });
-     };
-     const Entry* base = latest(img.address);
--    if (!base || base->mtl_format != MTLPixelFormatRGBA32Uint || !base->write_order) return 0;
-+    if (!base || !is_block_fmt(base->mtl_format) || !base->write_order) {
-+        if (log_packed && (!base || !base->write_order) && logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
-+            fprintf(stderr, "[gnm-packed] 0x%llx %ux%u bc%u tile %u: no GPU-written surface\n",
-+                    (unsigned long long)img.address, img.width, img.height, bpb, (uint32_t)img.tile_mode);
-+        else if (log_packed && base && base->write_order && logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
-+            fprintf(stderr, "[gnm-packed] 0x%llx %ux%u bc%u: GPU surface there is fmt %lu %ux%u, not packed blocks\n",
-+                    (unsigned long long)img.address, img.width, img.height, bpb, (unsigned long)base->mtl_format,
-+                    base->width, base->height);
-+        return 0;
-+    }
-     // The Neo alternate layout and bank swizzle affect macro tiles, not Thin1DThin.
-     const SurfaceDesc sd = img.ToSurfaceDesc();
-     SurfaceLayout layout{};
--    if (sd.layers != 1 || !ComputeSurfaceLayout(sd, &layout) ||
-+    if ((!is_array && sd.layers != 1) || !ComputeSurfaceLayout(sd, &layout) ||
-         layout.num_mips > MaxMips(img.width, img.height, 1))
-         return 0;
-     // shortcut: only a complete GPU chain, until GPU/guest composition is supported per mip.
-@@ -4788,14 +4875,28 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
-         const uint64_t addr = img.address + layout.mips[m].offset;
-         const Entry* e = m == 0 ? base : latest(addr);
-         const MipLayout& level = layout.mips[m];
--        if (!e || !e->write_order || e->mtl_format != MTLPixelFormatRGBA32Uint ||
--            e->tex_type != MTLTextureType2D || e->samples != 1 || e->levels != 1 ||
--            e->width != (std::max(1u, img.width >> m) + 3) / 4 ||
--            e->height != (std::max(1u, img.height >> m) + 3) / 4 ||
--            e->surf.tile_mode != sd.tile_mode || !(e->cb_swizzle == CompMapping{}) ||
-+        const uint32_t e_layers = e && e->tex ? (uint32_t)std::max<NSUInteger>(1, e->tex.arrayLength) : 0;
-+        if (!e || !e->write_order || !is_block_fmt(e->mtl_format) ||
-+            (is_array ? (e->tex_type != MTLTextureType2D && e->tex_type != MTLTextureType2DArray) || e_layers < want_layers
-+                      : e->tex_type != MTLTextureType2D) ||
-+            e->samples != 1 || e->levels != 1 ||
-+            // arrays: the smallest levels (under 4 blocks) are written by a padded 4x4-block target with the
-+            // same pitch/height; the copy takes only the blocks the level has (fix 35, dbg fix35 log)
-+            !BlockDimOk(e->width, (std::max(1u, img.width >> m) + 3) / 4, is_array) ||
-+            !BlockDimOk(e->height, (std::max(1u, img.height >> m) + 3) / 4, is_array) ||
-+            e->surf.tile_mode != sd.tile_mode || e->surf.alt_tile != sd.alt_tile || !(e->cb_swizzle == CompMapping{}) ||
-             e->layout.mips[0].pitch != level.pitch ||
--            e->layout.mips[0].height != level.height || e->size != level.size)
-+            e->layout.mips[0].height != level.height || (!is_array && e->size != level.size)) {
-+            if (log_packed && logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
-+                fprintf(stderr, "[gnm-packed] 0x%llx %ux%u x%u bc%u tile %u: chain breaks at mip %u/%u (%s) e: %ux%u x%u type %lu tile %u pitch %u/%u h %u/%u size %llu/%llu\n",
-+                        (unsigned long long)img.address, img.width, img.height, want_layers, bpb, (uint32_t)sd.tile_mode, m,
-+                        layout.num_mips, !e ? "no GPU surface" : !is_block_fmt(e->mtl_format) ? "format" : "layout",
-+                        e ? e->width : 0, e ? e->height : 0, e_layers, e ? (unsigned long)e->tex_type : 0ul,
-+                        e ? (uint32_t)e->surf.tile_mode : 0u, e ? e->layout.mips[0].pitch : 0u, level.pitch,
-+                        e ? e->layout.mips[0].height : 0u, level.height, e ? (unsigned long long)e->size : 0ull,
-+                        (unsigned long long)level.size);
-             return 0;
-+        }
-         TouchLocked(e);
-         srcs[m] = e->tex;
-         if (addrs) addrs[m] = addr;
-@@ -5135,7 +5236,7 @@ bool RawBlit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> tex, id<MT
-     const bool cube = tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray;
-     const bool is3d = tex.textureType == MTLTextureType3D;
-     const NSUInteger slices = tex.arrayLength * (cube ? 6 : 1);
--    id<MTLCommandBuffer> cb = [q commandBuffer];
-+    id<MTLCommandBuffer> cb = [q commandBuffer]; ps4gnm_watch_cb(cb, "side");
-     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-     NSUInteger off = 0;
-     const bool ds = fmt == kDepth32Float_Stencil8;
-@@ -5429,7 +5530,7 @@ bool SmallTargetTexelsAt(const ColorTarget& c, uint32_t width, uint32_t height,
-         const uint32_t storage_key = img.pixel.mtl_format ^ (0x80000000u) ^ ((uint32_t)e->tex.textureType << 12) ^
-                                      (uint32_t)e->tex.arrayLength;
-         if (!e->alias || e->alias_key != storage_key) {
--            id<MTLTexture> v = [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format];
-+            id<MTLTexture> v = !GnmViewFormatOk(e->tex, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format];
-             if (v) {
-                 ReleaseTextureLocked(AliasCopy(e));
-                 e->alias = v;
-@@ -5515,7 +5616,7 @@ static bool ReadTextureBytes(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTex
-         return true;
-     }
-     id<MTLBuffer> buf = [dev newBufferWithLength:out->size() options:MTLResourceStorageModeShared];
--    id<MTLCommandBuffer> cb = [q commandBuffer];
-+    id<MTLCommandBuffer> cb = [q commandBuffer]; ps4gnm_watch_cb(cb, "side");
-     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-     [bl copyFromTexture:tex
-                      sourceSlice:slice
-diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
-index a2febd1..946600d 100644
---- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
-+++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
-@@ -14,7 +14,14 @@
-         if (pixel_format == 0x80000000u) lin = MTLPixelFormatBGRA8Unorm;
-         else if (pixel_format == 0x80002200u) lin = MTLPixelFormatRGBA8Unorm;
-     }
--    const bool swap_rb = f == MTLPixelFormatRGB10A2Unorm && (pixel_format & 0xFF000000u) == 0x88000000u;
-+    // The target holds the display buffer's bytes in memory order; VideoOut's pixel format says
-+    // which byte is red. A8R8G8B8 (0x80000000) is B,G,R,A in memory, A8B8G8R8 (0x80002200) is
-+    // R,G,B,A: an RGBA8 target shown as A8R8G8B8 (NHL 19), or a BGRA8 target shown as A8B8G8R8,
-+    // needs red and blue swapped, as the 10-bit ARGB formats do.
-+    const bool rgba8 = f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatRGBA8Unorm_sRGB;
-+    const bool bgra8 = f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB;
-+    const bool swap_rb = (f == MTLPixelFormatRGB10A2Unorm && (pixel_format & 0xFF000000u) == 0x88000000u) ||
-+                         (rgba8 && pixel_format == 0x80000000u) || (bgra8 && pixel_format == 0x80002200u);
-     if (swap_rb) {
-         const MTLTextureSwizzleChannels sw = MTLTextureSwizzleChannelsMake(
-             MTLTextureSwizzleBlue, MTLTextureSwizzleGreen, MTLTextureSwizzleRed, MTLTextureSwizzleAlpha);
-diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c b/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c
-index 811db3d..ea01e6f 100644
---- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c
-+++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c
-@@ -10,6 +10,7 @@
- #include "ps4_gnm_metal.h"
- #include "ps4_equeue.h"
- #include <stdio.h>
-+#include <stdatomic.h>
- #include <stdlib.h>
- #include <string.h>
- #include <pthread.h>
-@@ -719,6 +720,19 @@ static int gnm_process_ring_span(GuestContext *ctx, GnmComputeQueue *q, uint32_t
-     uint64_t addr = q->ring_base_addr + (uint64_t)from_dw * 4u;
-     if (addr == 0 || addr >= ctx->mem_size || (uint64_t)size_dw * 4u > ctx->mem_size - addr) return 0;
-     const uint32_t *words = (const uint32_t *)(ctx->mem_base + addr);
-+    {
-+        static int s_dumps = 0;
-+        const char *e = getenv("PS4_GFX_WAIT_TRACE");
-+        if (e && *e && *e != '0' && s_dumps < 2 && size_dw >= 300 && size_dw <= 310) {
-+            s_dumps++;
-+            fprintf(stderr, "[cq-dump] from=%u size=%u\n", from_dw, size_dw);
-+            for (uint32_t i = 0; i < size_dw; i += 8) {
-+                fprintf(stderr, "[cq-dump] %4u:", i);
-+                for (uint32_t j = i; j < i + 8 && j < size_dw; j++) fprintf(stderr, " %08x", words[j]);
-+                fprintf(stderr, "\n");
-+            }
-+        }
-+    }
-     return ps4_gnm_metal_process_compute_packets(ctx, words, size_dw, q->pipe_id, (uint32_t)(q - g_compute_queues), q->read_ptr, q->ring_size_dw, from_dw);
- }
- 
-@@ -735,6 +749,24 @@ void ps4_gnm_dingdong(GuestContext *ctx, uint32_t gnm_vqid, uint32_t next_offs_d
- 
-     pthread_mutex_lock(&g_gnm_compute_mutex);
-     GnmComputeQueue *q = &g_compute_queues[gnm_vqid - 1];
-+    {
-+        static int s_trace = -1, s_n = 0;
-+        if (s_trace < 0) { const char *e = getenv("PS4_GFX_WAIT_TRACE"); s_trace = (e && *e && *e != '0'); }
-+        if (s_trace && s_n == 6 && q->in_use && q->ring_base_addr) {
-+            const uint32_t *rw = (const uint32_t *)(ctx->mem_base + q->ring_base_addr);
-+            fprintf(stderr, "[cq-redump] ring words 0..300 at dingdong #6\n");
-+            for (uint32_t i = 0; i < 300; i += 8) {
-+                fprintf(stderr, "[cq-redump] %4u:", i);
-+                for (uint32_t j = i; j < i + 8; j++) fprintf(stderr, " %08x", rw[j]);
-+                fprintf(stderr, "\n");
-+            }
-+        }
-+        if (s_trace && s_n < 400) {
-+            s_n++;
-+            fprintf(stderr, "[cq-ding] vqid=%u in_use=%d ring=%u offs %u -> %u\n", gnm_vqid, (int)q->in_use,
-+                    q->ring_size_dw, q->next_offs_dw, next_offs_dw);
-+        }
-+    }
-     if (!q->in_use || q->ring_size_dw == 0) {
-         pthread_mutex_unlock(&g_gnm_compute_mutex);
-         return;
-@@ -960,6 +992,20 @@ void ps4_gnm_signal_interrupt(uint32_t irq_id) {
-         }
-     }
-     pthread_mutex_unlock(&g_gnm_eq_mutex);
-+    {
-+        // PS4_EQ_TRACE=1: interrupts nobody is registered for (lost), and a running count
-+        static int tr = -1;
-+        if (tr < 0) { const char *e = getenv("PS4_EQ_TRACE"); tr = (e && e[0] && e[0] != '0') ? 1 : 0; }
-+        if (tr) {
-+            static _Atomic unsigned long long total;
-+            static _Atomic int lost_logged;
-+            const unsigned long long t = atomic_fetch_add(&total, 1) + 1;
-+            if (n == 0 && atomic_fetch_add(&lost_logged, 1) < 16)
-+                fprintf(stderr, "[eq-trace] GPU interrupt 0x%x raised with no equeue registered (lost)\n", irq_id);
-+            if ((t & (t - 1)) == 0 && t >= 1024)
-+                fprintf(stderr, "[eq-trace] GPU interrupts raised: %llu (last 0x%x, %d queue(s))\n", t, irq_id, n);
-+        }
-+    }
- 
-     for (int i = 0; i < n; i++) {
-         // Event data is the event type (sceGnmGetEqEventType), as shadPS4's interrupt handler.
-diff --git a/pkg/runtime/modules/libScePad/ps4_pad.m b/pkg/runtime/modules/libScePad/ps4_pad.m
-index 12ccf1f..947bbc3 100644
---- a/pkg/runtime/modules/libScePad/ps4_pad.m
-+++ b/pkg/runtime/modules/libScePad/ps4_pad.m
-@@ -12,6 +12,17 @@
- #include <time.h>
- 
- #include "ps4_pad.h"
-+
-+// PS4_INPUT_TRACE=1: log pad calls (NHL 24 input investigation).
-+static int pad_input_trace(void) {
-+  static int v = -1;
-+  if (v < 0) {
-+    const char *e = getenv("PS4_INPUT_TRACE");
-+    v = (e && e[0] && e[0] != '0') ? 1 : 0;
-+  }
-+  return v;
-+}
-+#define PTRACE(...) do { if (pad_input_trace()) fprintf(stderr, "[input-trace] " __VA_ARGS__); } while (0)
- #include "ps4_pad_motion.h"
- 
- #define MAX_PAD_HANDLES 4
-@@ -1005,6 +1016,7 @@ void shim_scePadOpen(GuestContext *ctx) {
-   void *param = paramGuest ? (void *)(ctx->mem_base + paramGuest) : NULL;
- 
-   int32_t ret = scePadOpen(userId, type, index, param);
-+  PTRACE("scePadOpen(user %d, type %d, index %d) -> %d\n", userId, type, index, ret);
-   ctx->rax = (uint64_t)(int64_t)ret;
-   SHIM_RETURN();
- }
-@@ -1023,6 +1035,18 @@ void shim_scePadReadState(GuestContext *ctx) {
-       dataGuest ? (OrbisPadData *)(ctx->mem_base + dataGuest) : NULL;
- 
-   int32_t ret = scePadReadState(handle, data);
-+  if (pad_input_trace()) {
-+    static uint64_t calls;
-+    static uint32_t last_buttons = 0xffffffffu;
-+    calls++;
-+    if (ret != 0 || !data) {
-+      if (calls < 20) PTRACE("scePadReadState(h %d) -> %d\n", handle, ret);
-+    } else if (calls == 1 || data->buttons != last_buttons) {
-+      PTRACE("scePadReadState(h %d) #%llu buttons 0x%08x connected %u\n", handle,
-+             (unsigned long long)calls, data->buttons, data->connected);
-+      last_buttons = data->buttons;
-+    }
-+  }
-   ctx->rax = (uint64_t)(int64_t)ret;
-   SHIM_RETURN();
- }
-@@ -1035,6 +1059,18 @@ void shim_scePadRead(GuestContext *ctx) {
-       dataGuest ? (OrbisPadData *)(ctx->mem_base + dataGuest) : NULL;
- 
-   int32_t ret = scePadRead(handle, data, count);
-+  if (pad_input_trace()) {
-+    static uint64_t calls;
-+    static uint32_t last_buttons = 0xffffffffu;
-+    calls++;
-+    if (ret < 0 || !data) {
-+      if (calls < 20) PTRACE("scePadRead(h %d, n %d) -> %d\n", handle, count, ret);
-+    } else if (calls == 1 || data->buttons != last_buttons) {
-+      PTRACE("scePadRead(h %d) #%llu -> %d buttons 0x%08x connected %u\n", handle,
-+             (unsigned long long)calls, ret, data->buttons, data->connected);
-+      last_buttons = data->buttons;
-+    }
-+  }
-   ctx->rax = (uint64_t)(int64_t)ret;
-   SHIM_RETURN();
- }
-@@ -1056,7 +1092,9 @@ void shim_scePadGetHandle(GuestContext *ctx) {
-   int32_t userID = (int32_t)ctx->rdi;
-   int32_t type = (int32_t)ctx->rsi;
-   int32_t index = (int32_t)ctx->rdx;
--  ctx->rax = (uint64_t)(int64_t)scePadGetHandle(userID, type, index);
-+  const int32_t gh = scePadGetHandle(userID, type, index);
-+  PTRACE("scePadGetHandle(user %d, type %d, index %d) -> %d\n", userID, type, index, gh);
-+  ctx->rax = (uint64_t)(int64_t)gh;
-   SHIM_RETURN();
- }
- 
-@@ -1349,7 +1387,9 @@ void shim_scePadOpenExt(GuestContext *ctx) {
-     int32_t type = (int32_t)ctx->rsi;
-     int32_t index = (int32_t)ctx->rdx;
-     const void *param = ctx->rcx ? (const void *)(ctx->mem_base + ctx->rcx) : NULL;
--    ctx->rax = (uint64_t)(int64_t)scePadOpenExt(userId, type, index, param);
-+    const int32_t r = scePadOpenExt(userId, type, index, param);
-+    PTRACE("scePadOpenExt(user %d, type %d, index %d) -> %d\n", userId, type, index, r);
-+    ctx->rax = (uint64_t)(int64_t)r;
-     SHIM_RETURN();
- }
- void shim_scePadOutputReport(GuestContext *ctx) {
-diff --git a/pkg/runtime/modules/libSceSaveData/ps4_savedata.c b/pkg/runtime/modules/libSceSaveData/ps4_savedata.c
-index eccbc57..1154225 100644
---- a/pkg/runtime/modules/libSceSaveData/ps4_savedata.c
-+++ b/pkg/runtime/modules/libSceSaveData/ps4_savedata.c
-@@ -372,6 +372,42 @@ static bool sd_load_param(const char *dir_path, SdParam *out) {
-     return got == sizeof(*out);
- }
- 
-+// The size a save was created with (SAVEDATA_BLOCKS in its sce_sys/param.sfo, a 64-bit value written by
-+// sd_write_sfo), or 0 if unknown. A real PS4 reports this size for an existing save. Reporting the
-+// 1 GiB maximum instead made NHL 24 believe its 18 MiB profile save used 1 GiB, so it refused to
-+// create a Franchise save ("not enough system storage").
-+static uint64_t sd_load_blocks(const char *dir_path) {
-+    char sfo_path[1200];
-+    snprintf(sfo_path, sizeof(sfo_path), "%s/%s", dir_path, SD_PARAM_SFO);
-+    FILE *f = fopen(sfo_path, "rb");
-+    if (!f) return 0;
-+    uint8_t buf[8192];
-+    size_t n = fread(buf, 1, sizeof(buf), f);
-+    fclose(f);
-+    if (n < 20 || memcmp(buf, "\0PSF", 4) != 0) return 0;
-+    uint32_t kt, dt, cnt;
-+    memcpy(&kt, buf + 8, 4);
-+    memcpy(&dt, buf + 12, 4);
-+    memcpy(&cnt, buf + 16, 4);
-+    for (uint32_t i = 0; i < cnt && i < 256; i++) {
-+        size_t e = 20 + 16 * (size_t)i;
-+        if (e + 16 > n) break;
-+        uint16_t ko;
-+        uint32_t len, off;
-+        memcpy(&ko, buf + e, 2);
-+        memcpy(&len, buf + e + 4, 4);
-+        memcpy(&off, buf + e + 12, 4);
-+        size_t k = (size_t)kt + ko;
-+        if (k >= n || strncmp((const char *)buf + k, "SAVEDATA_BLOCKS", n - k) != 0) continue;
-+        size_t v = (size_t)dt + off;
-+        if (len < 8 || v + 8 > n) return 0;
-+        uint64_t blocks;
-+        memcpy(&blocks, buf + v, 8);
-+        return (blocks >= SD_BLOCKS_MIN && blocks <= SD_BLOCKS_MAX) ? blocks : 0;
-+    }
-+    return 0;
-+}
-+
- static int sd_store_param(const char *dir_path, const SdParam *param, const char *dir_name, uint64_t blocks) {
-     char sys_path[1200];
-     snprintf(sys_path, sizeof(sys_path), "%s/sce_sys", dir_path);
-@@ -597,7 +633,9 @@ static int32_t sd_mount_internal(GuestContext *ctx, int32_t userId, const char *
-     memset(slot, 0, sizeof(*slot));
-     slot->active = true;
-     slot->user_id = userId;
--    slot->blocks = (blocks >= SD_BLOCKS_MIN && blocks <= SD_BLOCKS_MAX) ? blocks : SD_DEFAULT_BLOCKS;
-+    uint64_t stored_blocks = exists ? sd_load_blocks(host_path) : 0;
-+    slot->blocks = stored_blocks ? stored_blocks
-+                 : (blocks >= SD_BLOCKS_MIN && blocks <= SD_BLOCKS_MAX) ? blocks : SD_DEFAULT_BLOCKS;
-     slot->read_only = is_ro;
-     snprintf(slot->dir_name, sizeof(slot->dir_name), "%s", dir_name);
-     snprintf(slot->mount_point, sizeof(slot->mount_point), "/savedata%d", slot_idx);
-@@ -923,6 +961,7 @@ typedef struct SdSearchEntry {
-     char name[SD_DIRNAME_SIZE];
-     SdParam param;
-     uint64_t used_blocks;
-+    uint64_t blocks;      // the size the save was created with
- } SdSearchEntry;
- 
- static uint32_t g_sd_sort_key;
-@@ -1004,6 +1043,8 @@ int32_t sceSaveDataDirNameSearch(GuestContext *ctx, const SdDirNameSearchCond *c
-                 e->param.mtime = (int64_t)st.st_mtime;
-             }
-             e->used_blocks = sd_dir_used_blocks(path);
-+            e->blocks = sd_load_blocks(path);
-+            if (!e->blocks) e->blocks = SD_DEFAULT_BLOCKS;
-         }
-         closedir(d);
-     }
-@@ -1029,18 +1070,22 @@ int32_t sceSaveDataDirNameSearch(GuestContext *ctx, const SdDirNameSearchCond *c
-             if (params) params[i] = entries[i].param;
-             if (infos) {
-                 memset(&infos[i], 0, sizeof(infos[i]));
--                infos[i].blocks = SD_DEFAULT_BLOCKS;
--                infos[i].freeBlocks = entries[i].used_blocks < SD_DEFAULT_BLOCKS
--                                          ? SD_DEFAULT_BLOCKS - entries[i].used_blocks : 0;
-+                infos[i].blocks = entries[i].blocks;
-+                infos[i].freeBlocks = entries[i].used_blocks < entries[i].blocks
-+                                          ? entries[i].blocks - entries[i].used_blocks : 0;
-             }
-         }
-     }
-     result->setNum = set;
-     pthread_mutex_unlock(&g_savedata_mutex);
--    free(entries);
- 
-     fprintf(stderr, "[ps4-savedata] DirNameSearch: user=%d pattern='%s' -> %zu hit(s)\n",
-             cond->userId, pattern, count);
-+    for (size_t i = 0; i < count; i++) {
-+        fprintf(stderr, "[ps4-savedata]   '%s': %llu blocks, %llu used\n", entries[i].name,
-+                (unsigned long long)entries[i].blocks, (unsigned long long)entries[i].used_blocks);
-+    }
-+    free(entries);
-     return 0;
- }
- 
-diff --git a/pkg/runtime/modules/libSceUserService/ps4_user_service.c b/pkg/runtime/modules/libSceUserService/ps4_user_service.c
-index f7ad608..047e41d 100644
---- a/pkg/runtime/modules/libSceUserService/ps4_user_service.c
-+++ b/pkg/runtime/modules/libSceUserService/ps4_user_service.c
-@@ -35,6 +35,17 @@ static size_t g_events_head, g_events_len, g_events_cap;
- static EventCallback *g_callbacks;
- static size_t g_callbacks_len, g_callbacks_cap;
- 
-+// PS4_INPUT_TRACE=1: log user-service calls (NHL 24 input investigation).
-+static int input_trace(void) {
-+    static int v = -1;
-+    if (v < 0) {
-+        const char *e = getenv("PS4_INPUT_TRACE");
-+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
-+    }
-+    return v;
-+}
-+#define UTRACE(...) do { if (input_trace()) fprintf(stderr, "[input-trace] " __VA_ARGS__); } while (0)
-+
- static void *guest_ptr(const GuestContext *ctx, uint64_t addr) {
-     return addr ? (void *)(ctx->mem_base + addr) : NULL;
- }
-@@ -247,24 +258,53 @@ void shim_sceUserServiceInitialize(GuestContext *ctx) {
-     SHIM_RETURN();
- }
- 
-+void shim_sceUserServiceInitialize2(GuestContext *ctx) {
-+    // Same effect as Initialize: queue the boot login of the initial user.
-+    const int32_t r = sceUserServiceInitialize(NULL);
-+    UTRACE("sceUserServiceInitialize2(threadPrio=%d, affinity=0x%llx) -> %d\n", (int32_t)ctx->rdi,
-+           (unsigned long long)ctx->rsi, r);
-+    ctx->rax = (uint64_t)(int64_t)r;
-+    SHIM_RETURN();
-+}
-+
- void shim_sceUserServiceGetInitialUser(GuestContext *ctx) {
--    ctx->rax = (uint64_t)(int64_t)sceUserServiceGetInitialUser(guest_ptr(ctx, ctx->rdi));
-+    int32_t *out = guest_ptr(ctx, ctx->rdi);
-+    const int32_t r = sceUserServiceGetInitialUser(out);
-+    UTRACE("sceUserServiceGetInitialUser -> %d user %d\n", r, out ? *out : -1);
-+    ctx->rax = (uint64_t)(int64_t)r;
-     SHIM_RETURN();
- }
- 
- void shim_sceUserServiceGetLoginUserIdList(GuestContext *ctx) {
--    ctx->rax = (uint64_t)(int64_t)sceUserServiceGetLoginUserIdList(guest_ptr(ctx, ctx->rdi));
-+    OrbisUserServiceLoginUserIdList *list = guest_ptr(ctx, ctx->rdi);
-+    const int32_t r = sceUserServiceGetLoginUserIdList(list);
-+    if (list) {
-+        UTRACE("sceUserServiceGetLoginUserIdList -> %d [%d %d %d %d]\n", r, list->userId[0],
-+               list->userId[1], list->userId[2], list->userId[3]);
-+    }
-+    ctx->rax = (uint64_t)(int64_t)r;
-     SHIM_RETURN();
- }
- 
- void shim_sceUserServiceGetUserName(GuestContext *ctx) {
-+    UTRACE("sceUserServiceGetUserName(user %d)\n", (int32_t)ctx->rdi);
-     ctx->rax = (uint64_t)(int64_t)sceUserServiceGetUserName((int32_t)ctx->rdi, guest_ptr(ctx, ctx->rsi),
-                                                             (size_t)ctx->rdx);
-     SHIM_RETURN();
- }
- 
- void shim_sceUserServiceGetEvent(GuestContext *ctx) {
--    ctx->rax = (uint64_t)(int64_t)sceUserServiceGetEvent(guest_ptr(ctx, ctx->rdi));
-+    OrbisUserServiceEvent *ev = guest_ptr(ctx, ctx->rdi);
-+    const int32_t r = sceUserServiceGetEvent(ev);
-+    if (r == 0 && ev) {
-+        UTRACE("sceUserServiceGetEvent -> type %d user %d\n", ev->eventType, ev->userId);
-+    } else {
-+        static int no_event_logged;
-+        if (!no_event_logged++) {
-+            UTRACE("sceUserServiceGetEvent -> 0x%x (first empty poll)\n", (uint32_t)r);
-+        }
-+    }
-+    ctx->rax = (uint64_t)(int64_t)r;
-     SHIM_RETURN();
- }
- 
-@@ -274,6 +314,7 @@ void shim_sceUserServiceGetUserColor(GuestContext *ctx) {
- }
- 
- void shim_sceUserServiceRegisterEventCallback(GuestContext *ctx) {
-+    UTRACE("sceUserServiceRegisterEventCallback(func=0x%llx)\n", (unsigned long long)ctx->rdi);
-     ctx->rax = (uint64_t)(int64_t)sceUserServiceRegisterEventCallback(ctx->rdi, ctx->rsi);
-     SHIM_RETURN();
- }
-diff --git a/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c b/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c
-index 1c6e77a..d63a979 100644
---- a/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c
-+++ b/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c
-@@ -215,7 +215,7 @@ PS4_HLE_STUB(sceUserServiceGetVolumeForController)
- PS4_HLE_STUB(sceUserServiceGetVolumeForGenericUSB)
- PS4_HLE_STUB(sceUserServiceGetVolumeForMorpheusSidetone)
- PS4_HLE_STUB(sceUserServiceGetVolumeForSidetone)
--PS4_HLE_STUB(sceUserServiceInitialize2)
-+// sceUserServiceInitialize2: implemented in ps4_user_service.c (NHL 24 calls it instead of Initialize)
- PS4_HLE_STUB(sceUserServiceIsGuestUser)
- PS4_HLE_STUB(sceUserServiceIsKratosPrimaryUser)
- PS4_HLE_STUB(sceUserServiceIsKratosUser)
-diff --git a/pkg/runtime/modules/libkernel/ps4_kernel_sys.c b/pkg/runtime/modules/libkernel/ps4_kernel_sys.c
-index 8dd3ea9..b0afcfa 100644
---- a/pkg/runtime/modules/libkernel/ps4_kernel_sys.c
-+++ b/pkg/runtime/modules/libkernel/ps4_kernel_sys.c
-@@ -606,6 +606,16 @@ void shim_getargv(GuestContext *ctx) {
-     SHIM_RETURN();
- }
- 
-+// int getargc(void): the argc that getargv's array holds, stored as an int32 just before it.
-+void shim_getargc(GuestContext *ctx) {
-+    if (ctx && ctx->args_addr && ctx->mem_base) {
-+        ctx->rax = (uint64_t)(int64_t)*(int32_t *)(ctx->mem_base + ctx->args_addr);
-+    } else {
-+        ctx->rax = 0;
-+    }
-+    SHIM_RETURN();
-+}
-+
- void shim___progname(GuestContext *ctx) {
-     if (ctx && ctx->args_addr && ctx->mem_base) {
-         uint64_t argv0 = *(uint64_t *)(ctx->mem_base + ctx->args_addr + 8ULL);
-diff --git a/pkg/runtime/modules/libkernel/ps4_kernel_sys.h b/pkg/runtime/modules/libkernel/ps4_kernel_sys.h
-index 952be80..eb0d098 100644
---- a/pkg/runtime/modules/libkernel/ps4_kernel_sys.h
-+++ b/pkg/runtime/modules/libkernel/ps4_kernel_sys.h
-@@ -102,6 +102,7 @@ void shim_sceKernelGetModuleInfoForUnwind(GuestContext *ctx);
- void shim_sceKernelGetModuleInfoFromAddr(GuestContext *ctx);
- void shim___progname(GuestContext *ctx);
- void shim_getargv(GuestContext *ctx);
-+void shim_getargc(GuestContext *ctx);
- void shim_sceLibcHeapGetTraceInfo(GuestContext *ctx);
- void shim_Need_sceLibcInternal(GuestContext *ctx);
- void shim_sigreturn(GuestContext *ctx);
-diff --git a/pkg/runtime/core/recomp_runtime.c b/pkg/runtime/core/recomp_runtime.c
-index a1248c3..cb7fdc4 100644
---- a/pkg/runtime/core/recomp_runtime.c
-+++ b/pkg/runtime/core/recomp_runtime.c
-@@ -689,6 +689,20 @@ GuestContext *recomp_init_runtime_file(const char *image_filename,
-   // the C build"; the eboot's first segment also starts at guest address 0 in some games.
-   // GPU windows never cover this range (ps4_gnm_guest_window.h), so Metal works either way.
-   const char *null_guard = getenv("PS4_NULL_GUARD");
-+  // NHL24 FIX 21: guest [0, 0x10000) reads as zeros (default; PS4_NULL_ZERO=0 keeps the image there).
-+  // The image maps its first segment at guest 0, so a near-NULL read (e.g. NHL24 0x18edc9b
-+  // [NULL+8*i+0x50]) returned code bytes, which the game then used as a pointer; with zeros its
-+  // own NULL checks take the "not found" path. NHL24 never reads [0, 0x10000) as data (all of it is
-+  // code, and no RIP-relative or absolute operand of the eboot points there); its code runs lifted.
-+  const char *null_zero = getenv("PS4_NULL_ZERO");
-+  if (!(null_guard && null_guard[0] == '1') && !(null_zero && null_zero[0] == '0') && image_sz > 0) {
-+    if (mmap(ctx->mem_base, 0x10000, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) !=
-+        MAP_FAILED) {
-+      fprintf(stderr, "[ps4-recomp] guest [0, 0x10000) reads as zeros (PS4_NULL_ZERO=0 to keep the image there)\n");
-+    } else {
-+      fprintf(stderr, "[ps4-recomp] PS4_NULL_ZERO: mmap failed: %s\n", strerror(errno));
-+    }
-+  }
-   if (null_guard && null_guard[0] == '1') {
-     if (mprotect(ctx->mem_base, 0x10000, PROT_NONE) == 0) {
-       fprintf(stderr, "[ps4-recomp] PS4_NULL_GUARD: guest [0, 0x10000) is PROT_NONE\n");
-@@ -2191,4 +2205,44 @@ void shim_module_start(GuestContext *ctx) {
- void shim_module_stop(GuestContext *ctx) {
-     ctx->rax = 0;
-     SHIM_RETURN();
--}
-\ No newline at end of file
-+}
-+
-+// NHL24 fix 29: a non-fixed request with an address hint. The console kernel (FreeBSD mmap) takes the
-+// first free range at or above the hint; recomp_vm_alloc_named_aligned instead takes the best fit low
-+// in memory, which can land inside a range the game manages itself with fixed maps. Run crash8: a
-+// 2 MiB reserve hinted at 0x1000000000 was placed at 0x190600000, the game's MAP_FIXED|NO_OVERWRITE
-+// map at 0x1905f0000 then failed and Job threads called through NULL. Returns -1 when nothing fits
-+// above the hint (the caller falls back to the old placement).
-+uint64_t recomp_vm_alloc_above_hint(GuestContext *ctx, uint64_t hint, size_t size, size_t alignment, int prot,
-+                                    int flags, const char *name) {
-+  if (!ctx || size == 0 || hint == 0) return (uint64_t)-1;
-+  if (alignment < 16384) alignment = 16384;
-+  GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
-+  const size_t aligned_size = (size + alignment - 1) & ~(alignment - 1);
-+  // fix 29b: run crash9 crashed in the game's allocator (fn_0x8e30cf0) once such ranges sat above
-+  // 0x1000000000 (2^36): it packs addresses in 36 bits. So instead of "at or above the hint", take the
-+  // HIGHEST free range below the old preferred limit (PS4_VM_HINT_LIMIT, default 0x800000000 = 32 GiB):
-+  // still far from the low ranges the game manages with fixed maps, inside the space it always used.
-+  static uint64_t limit = 0;
-+  if (!limit) {
-+    const char *e = getenv("PS4_VM_HINT_LIMIT");
-+    limit = e ? strtoull(e, NULL, 0) : 0x800000000ULL;
-+  }
-+  (void)hint;
-+  for (int attempt = 0; attempt < 4; attempt++) {
-+    uint64_t cand = (uint64_t)-1;
-+    pthread_mutex_lock(&proc->vm_mutex);
-+    for (GuestVMExtent *e = proc->vm_extents; e; e = e->next) {
-+      if (!e->is_free || e->addr >= limit) continue;
-+      uint64_t end = e->addr + e->size < limit ? e->addr + e->size : limit;
-+      if (end < e->addr + aligned_size) continue;
-+      uint64_t a = (end - aligned_size) & ~(alignment - 1);
-+      if (a >= e->addr && (cand == (uint64_t)-1 || a > cand)) cand = a;
-+    }
-+    pthread_mutex_unlock(&proc->vm_mutex);
-+    if (cand == (uint64_t)-1) return (uint64_t)-1;
-+    uint64_t r = recomp_vm_alloc_fixed(ctx, cand, aligned_size, prot, flags, name);
-+    if (r != (uint64_t)-1) return r;
-+  }
-+  return (uint64_t)-1;
-+}
-diff --git a/pkg/runtime/core/recomp_runtime.h b/pkg/runtime/core/recomp_runtime.h
-index 84984c7..5891df3 100644
---- a/pkg/runtime/core/recomp_runtime.h
-+++ b/pkg/runtime/core/recomp_runtime.h
-@@ -79,6 +79,7 @@ uint64_t recomp_vm_alloc(GuestContext *ctx, size_t size);
- uint64_t recomp_vm_alloc_named(GuestContext *ctx, size_t size, int prot, int flags, const char *name);
- uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size, size_t alignment, int prot, int flags, const char *name);
- uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr, size_t size, int prot, int flags, const char *name);
-+uint64_t recomp_vm_alloc_above_hint(GuestContext *ctx, uint64_t hint, size_t size, size_t alignment, int prot, int flags, const char *name);
- int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size);
- bool recomp_vm_split_extent_at(GuestContext *proc, uint64_t at);
- int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, bool committed);
 diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.c b/pkg/runtime/kernel/memory/ps4_direct_mem.c
 index 6453128..9b9c6e5 100644
 --- a/pkg/runtime/kernel/memory/ps4_direct_mem.c
@@ -3304,6 +2120,35 @@ index 6453128..9b9c6e5 100644
 +    ctx->rax = (uint64_t)(int64_t)rc;
 +    SHIM_RETURN();
 +}
+diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.h b/pkg/runtime/kernel/memory/ps4_direct_mem.h
+index 718f319..de12cac 100644
+--- a/pkg/runtime/kernel/memory/ps4_direct_mem.h
++++ b/pkg/runtime/kernel/memory/ps4_direct_mem.h
+@@ -106,6 +106,8 @@ int sceKernelMtypeprotect(GuestContext *ctx, const void *addr, size_t size, int
+ int sceKernelConfiguredFlexibleMemorySize(GuestContext *ctx, uint64_t *sizeOut);
+ size_t sceKernelAvailableFlexibleMemorySize(GuestContext *ctx);
+ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut);
++int sceKernelBatchMap2(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut,
++                       int flags);
+ int sceKernelVirtualQuery(GuestContext *ctx, const void *addr, int flags, OrbisKernelVirtualQueryInfo *info, size_t infoSize);
+ int sceKernelQueryMemoryProtection(GuestContext *ctx, const void *addr, void **start, void **end, int *prot);
+ 
+@@ -123,6 +125,7 @@ void shim_sceKernelReleaseDirectMemory(GuestContext *ctx);
+ void shim_sceKernelCheckedReleaseDirectMemory(GuestContext *ctx);
+ void shim_sceKernelDirectMemoryQuery(GuestContext *ctx);
+ void shim_sceKernelMapDirectMemory(GuestContext *ctx);
++void shim_sceKernelMapDirectMemory2(GuestContext *ctx);
+ void shim_sceKernelGetDirectMemorySize(GuestContext *ctx);
+ void shim_sceKernelAvailableDirectMemorySize(GuestContext *ctx);
+ void shim_sceKernelMapFlexibleMemory(GuestContext *ctx);
+@@ -132,6 +135,7 @@ void shim_sceKernelSetVirtualRangeName(GuestContext *ctx);
+ void shim_sceKernelMprotect(GuestContext *ctx);
+ void shim_sceKernelMtypeprotect(GuestContext *ctx);
+ void shim_sceKernelBatchMap(GuestContext *ctx);
++void shim_sceKernelBatchMap2(GuestContext *ctx);
+ void shim_sceKernelConfiguredFlexibleMemorySize(GuestContext *ctx);
+ void shim_sceKernelAvailableFlexibleMemorySize(GuestContext *ctx);
+ void shim_sceKernelVirtualQuery(GuestContext *ctx);
 diff --git a/pkg/runtime/kernel/threading/ps4_threading.c b/pkg/runtime/kernel/threading/ps4_threading.c
 index 1b64193..3491b2b 100644
 --- a/pkg/runtime/kernel/threading/ps4_threading.c
@@ -3458,8 +2303,171 @@ index 1b64193..3491b2b 100644
 +  pthread_mutex_unlock(&g_threads_mutex);
 +  fprintf(stderr, "[threads] dump end\n");
 +}
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h
+index 26a6876..e25e1f0 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend.h
+@@ -339,11 +339,14 @@ public:
+                                      MTLSize size, id<MTLTexture> dst, uint32_t slice, uint32_t level,
+                                      MTLOrigin origin) = 0;
+     // One RGBA32Uint texel holds one 16-byte BC block; Metal cannot blit between their formats.
++    // NHL24: src_slice/dst_slice/staging_off for BC arrays (crowd clothing, one block target layer per layer)
+     void CopyPackedMipLevel(id<MTLTexture> blocks, id<MTLBuffer> staging, id<MTLTexture> dst,
+-                            uint32_t level, MTLSize size) {
+-        const uint64_t row = blocks.width * 16;
+-        CopyTextureToBuffer(blocks, MTLSizeMake(blocks.width, blocks.height, 1), staging, row);
+-        CopyBufferToTexture(staging, 0, row, 0, size, dst, 0, level, MTLOriginMake(0, 0, 0));
++                            uint32_t level, MTLSize size, uint32_t src_slice = 0, uint32_t dst_slice = 0,
++                            uint64_t staging_off = 0) {
++        const uint64_t row = blocks.width * ((blocks.pixelFormat == MTLPixelFormatRG32Uint ||
++                                                  blocks.pixelFormat == MTLPixelFormatRGBA16Uint) ? 8 : 16);
++        CopyTextureToBuffer(blocks, MTLSizeMake(blocks.width, blocks.height, 1), staging, row, staging_off, src_slice);
++        CopyBufferToTexture(staging, staging_off, row, 0, size, dst, dst_slice, level, MTLOriginMake(0, 0, 0));
+     }
+ 
+     // ---- residency (thread-safe). Metal 3: bound resources are resident by themselves, these do
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
+index 74ef47d..3a1cba2 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
+@@ -1,3 +1,6 @@
++#include <string>
++#include <mutex>
++#include <mach/mach_time.h>
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ // PS4Recomp - the Metal 3 renderer backend (ps4_gnm_backend_metal3.h). Each method is the Metal 3
+ // code of the renderer site named in its comment (ps4_gnm_draw.mm before the backend seam).
+@@ -86,6 +89,59 @@
+     return true;
+ }
+ 
++
++// PS4_GNM_HANG_REPORT_MS (debug): watch any command buffer (upload, side queue). Call before its
++// commit. If it has not completed hang_ms after this call, log what Metal says about it.
++void ps4gnm_watch_cb(id<MTLCommandBuffer> cb, const char* what) {
++    static const long hang_ms = getenv("PS4_GNM_HANG_REPORT_MS") ? atol(getenv("PS4_GNM_HANG_REPORT_MS")) : 0;
++    if (hang_ms <= 0 || !cb) return;
++    auto done = std::make_shared<std::atomic<bool>>(false);
++    [cb addCompletedHandler:^(id<MTLCommandBuffer>) { done->store(true, std::memory_order_release); }];
++    for (long k = 1; k <= 3; k++) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (hang_ms * k + 250) * NSEC_PER_MSEC),
++                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++            if (done->load(std::memory_order_acquire)) return;
++            static const char* names[] = {"NotEnqueued", "Enqueued", "Committed", "Scheduled", "Completed", "Error"};
++            const MTLCommandBufferStatus st = cb.status;
++            fprintf(stderr, "[gnm-hang] %s command buffer '%s' (queue '%s') not complete %.1f s after creation: Metal status %s; GPU %s\n",
++                    what, cb.label ? cb.label.UTF8String : "?", cb.commandQueue.label ? cb.commandQueue.label.UTF8String : "?",
++                    (hang_ms * k + 250) / 1000.0, st <= 5 ? names[st] : "?", cb.GPUStartTime > 0 ? "started" : "NEVER STARTED");
++        });
++    }
++}
++
++
++// PS4_GNM_HANG_REPORT_MS (debug): a progress marker on the main queue. After each main encoder
++// the command buffer signals g_prog.ev with the next number, and the number's encoder label is
++// kept; at a hang the event's value names the last finished encoder, and the next one is stuck.
++namespace {
++struct Progress {
++    id<MTLSharedEvent> ev = nil;
++    uint64_t n = 0;                       // encoder thread only
++    std::mutex mu;
++    static constexpr size_t kRing = 8192;
++    std::string label[kRing];
++};
++Progress g_prog;
++bool ProgressOn() {
++    static const bool on = getenv("PS4_GNM_HANG_REPORT_MS") != nullptr;
++    return on;
++}
++} // namespace
++
++void ps4gnm_progress_report(const char* why) {
++    if (!ProgressOn() || !g_prog.ev) return;
++    const uint64_t done = g_prog.ev.signaledValue;
++    std::lock_guard<std::mutex> lk(g_prog.mu);
++    const uint64_t last = g_prog.n;
++    fprintf(stderr, "[gnm-progress] %s: GPU finished encoder #%llu of %llu encoded\n", why,
++            (unsigned long long)done, (unsigned long long)last);
++    for (uint64_t i = done > 2 ? done - 2 : 1; i <= done + 3 && i <= last; i++)
++        fprintf(stderr, "[gnm-progress]   #%llu %s %s\n", (unsigned long long)i,
++                g_prog.label[i % Progress::kRing].c_str(), i == done + 1 ? "<== STUCK HERE (first not finished)" :
++                i <= done ? "(finished)" : "(waiting)");
++}
++
+ // EnsureCmd / SampledTexture (S.upload_cmd): commandBuffer or commandBufferWithDescriptor with
+ // MTLCommandBufferErrorOptionEncoderExecutionStatus; the upload command buffer logs its failure.
+ void Metal3Backend::BeginCmd(GnmCmdTarget t, NSString* label, bool encoder_status) {
+@@ -119,6 +175,7 @@
+         UseTarget(prev);
+     }
+     FinishTimes(u, u.cmd);
++    ps4gnm_watch_cb(u.cmd, "upload");
+     [u.cmd commit];
+     u.cmd = nil;
+     commits_.fetch_add(1, std::memory_order_relaxed);
+@@ -155,6 +212,35 @@
+     std::shared_ptr<std::atomic<uint64_t>> handled = handled_[queue];
+     std::shared_ptr<Finished> finished = finished_;
+     main_commits_++;
++    // PS4_GNM_HANG_REPORT_MS (debug): for a command buffer whose completion was not handled in
++    // time, say what Metal itself thinks: never started (waiting behind something), running, or
++    // done with its completion handler stuck (a CPU-side deadlock).
++    static const long hang_ms = getenv("PS4_GNM_HANG_REPORT_MS") ? atol(getenv("PS4_GNM_HANG_REPORT_MS")) : 0;
++    if (hang_ms > 0) {
++        // same clock as GPUStartTime (mach absolute time in seconds)
++        static const auto host_s = [] {
++            mach_timebase_info_data_t tb;
++            mach_timebase_info(&tb);
++            return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9;
++        };
++        const double commit_t = host_s();
++        for (long k = 1; k <= 3; k++) {
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (hang_ms * k + 250) * NSEC_PER_MSEC),
++                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++                if (handled->load(std::memory_order_acquire) >= seq) return;
++                const MTLCommandBufferStatus st = cb.status;
++                static const char* names[] = {"NotEnqueued", "Enqueued", "Committed", "Scheduled", "Completed", "Error"};
++                const double now = host_s();
++                const double gs = cb.GPUStartTime, ge = cb.GPUEndTime;
++                fprintf(stderr, "[gnm-hang] queue %d seq %llu '%s' %.1f s after commit: Metal status %s; GPU %s "
++                        "(started %.2f s ago, ended %s); handled seq %llu\n", queue, (unsigned long long)seq,
++                        cb.label ? cb.label.UTF8String : "?", now - commit_t, st <= 5 ? names[st] : "?",
++                        gs > 0 ? "started" : "NEVER STARTED", gs > 0 ? now - gs : 0.0, ge > 0 ? "yes" : "no",
++                        (unsigned long long)handled->load());
++                if (k == 1) ps4gnm_progress_report("main queue hang");
++            });
++        }
++    }
+     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+         uint64_t h = handled->load(std::memory_order_relaxed);
+         while (h < seq && !handled->compare_exchange_weak(h, seq, std::memory_order_release)) {
+@@ -282,9 +368,24 @@ static MTLStoreAction StoreOf(GnmStore s) {
+         x.fence = 0;
+     }
+     x.waited.clear();
++    const bool had = x.renc || x.cenc || x.blit;
++    NSString* lbl = x.renc ? x.renc.label : x.cenc ? x.cenc.label : x.blit ? x.blit.label : nil;
++    const char* kind = x.renc ? "render" : x.cenc ? "compute" : "blit";
+     if (x.renc) [x.renc endEncoding], x.renc = nil;
+     if (x.cenc) [x.cenc endEncoding], x.cenc = nil;
+     if (x.blit) [x.blit endEncoding], x.blit = nil;
++    if (had && ProgressOn() && cur_ == GnmCmdTarget::Main && x.cmd) {
++        if (!g_prog.ev) g_prog.ev = [queue_.device newSharedEvent];
++        const uint64_t v = ++g_prog.n;
++        {
++            std::lock_guard<std::mutex> lk(g_prog.mu);
++            char b[256];
++            snprintf(b, sizeof(b), "%s encoder '%s' in '%s'", kind, lbl ? lbl.UTF8String : "unlabelled",
++                     x.cmd.label ? x.cmd.label.UTF8String : "?");
++            g_prog.label[v % Progress::kRing] = b;
++        }
++        [x.cmd encodeSignalEvent:g_prog.ev value:v];
++    }
+     NoteEncoderEnded();
+ }
+ 
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
-index a106d79..6c06229 100644
+index a106d79..21d7d99 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
 @@ -651,14 +651,18 @@ void ArmMetaClear(MetaState& m, uint64_t bytes, uint64_t seq) {
@@ -3721,7 +2729,75 @@ index a106d79..6c06229 100644
              if (ShouldTrace()) {
                  fprintf(stderr, "[gnm-trace]    buf[%u] 0x%llx size %u stride %u%s\n", i, (unsigned long long)base,
                          bd.size_bytes, bd.stride, bb.is_written ? " written" : "");
-@@ -6669,8 +6860,14 @@ bool FloatCopyExact(MTLPixelFormat f) {
+@@ -6315,6 +6506,67 @@ void SyncDepthSibling(const DepthTarget& db, id<MTLTexture> t) {
+     LogWork("depth sample-count copy");
+ }
+ 
++// NHL24 fix 36: one depth/stencil surface drawn with several extents (the score banner masks:
++// 672x117, then 704x117 after a goal, same address and pitch) is one Metal texture per extent. A
++// new one starts with recycled memory, and the banner's first mask draw increments only where the
++// stencil is 0: stale stencil drew it in dots. Before a pass: a texture never written starts with
++// stencil 0; one that another extent's texture was written after gets that texture's overlapping
++// region, as the shared memory does on the console. PS4_GNM_NO_DEPTH_EXTENT_SYNC turns it off.
++void SyncDepthExtentSibling(const DepthTarget& db, id<MTLTexture> t) {
++    static const bool off = getenv("PS4_GNM_NO_DEPTH_EXTENT_SYNC") != nullptr;
++    if (off || !t || t.sampleCount != 1 || t.textureType != MTLTextureType2D) return;
++    static std::vector<id<MTLTexture>>& sibs = *new std::vector<id<MTLTexture>>;
++    S.tex->DepthExtentSiblings(db, t, &sibs);
++    id<MTLTexture> best = nil;
++    uint64_t bw = 0;
++    for (id<MTLTexture> s : sibs) {
++        const auto it = S.depth_last_write.find((__bridge void*)s);
++        if (it != S.depth_last_write.end() && it->second > bw) {
++            bw = it->second;
++            best = s;
++        }
++    }
++    sibs.clear();
++    uint64_t& tw = S.depth_last_write[(__bridge void*)t];
++    const bool fresh = tw == 0;
++    const bool stencil = HasStencil(t.pixelFormat);
++    const bool copy = best && bw > tw && BackendHas(kGnmCapCopies, "copy of a depth surface's other extent");
++    if (!copy && !(fresh && stencil)) {
++        if (fresh) tw = ++S.depth_write_clock;
++        return;
++    }
++    EndEncoders();
++    EnsureCmd();
++    if (fresh && stencil) {
++        GnmPassDesc pd;
++        pd.depth = {t, nil, 0, GnmLoad::Load, GnmStore::Store};
++        pd.stencil = {t, nil, 0, GnmLoad::Clear, GnmStore::Store};
++        pd.clear_stencil = 0;
++        pd.width = (uint32_t)t.width;
++        pd.height = (uint32_t)t.height;
++        if (S.be->BeginRender(pd)) S.be->EndEncoder();
++    }
++    if (copy) {
++        S.be->BeginCopies();
++        S.be->CopyTextureRegion(best, 0, 0, MTLOriginMake(0, 0, 0),
++                                MTLSizeMake(std::min(best.width, t.width), std::min(best.height, t.height), 1), t, 0,
++                                0, MTLOriginMake(0, 0, 0));
++        S.be->EndEncoder();
++    }
++    S.pending = true;
++    tw = ++S.depth_write_clock;
++    S.depth_version[(__bridge void*)t]++;
++    LogWork(copy ? "depth extent copy" : "fresh stencil clear");
++    static int logged = 0;
++    if (logged < 40) {
++        logged++;
++        fprintf(stderr, "[gnm-depthext] 0x%llx %lux%lu:%s%s\n",
++                (unsigned long long)(db.z_read_address ? db.z_read_address : db.stencil_read_address),
++                (unsigned long)t.width, (unsigned long)t.height, fresh && stencil ? " fresh, stencil cleared" : "",
++                copy ? " copied from the newer extent" : "");
++    }
++}
++
+ // A compute shader wrote a depth surface's memory through a 32-bit float storage image (e.g. the
+ // PS4 Pro resolve of the 2x checkerboard depth into a 1x depth buffer): move the values into the
+ // depth target used for rendering.
+@@ -6669,8 +6921,14 @@ bool FloatCopyExact(MTLPixelFormat f) {
      const bool volume = img.mtl_texture_type == MTLTextureType3D;
      if ((!volume && !IsMipChainType(img.mtl_texture_type)) || (!packed && img.num_levels < 2 && img.mtl_texture_type != MTLTextureType2DArray))
          return nil;
@@ -3738,7 +2814,7 @@ index a106d79..6c06229 100644
          return nil;
      const uint32_t total_slices =
          volume || img.mtl_texture_type == MTLTextureType2D ? 1u : std::max(1u, img.num_layers);
-@@ -6703,7 +6900,7 @@ bool FloatCopyExact(MTLPixelFormat f) {
+@@ -6703,7 +6961,7 @@ bool FloatCopyExact(MTLPixelFormat f) {
          }
          State::MipChain& mc = it->second;
          if (!mc.sample_view || !(mc.sample_swizzle == img.view_swizzle)) {
@@ -3747,7 +2823,7 @@ index a106d79..6c06229 100644
                                                         textureType:mc.tex.textureType
                                                              levels:NSMakeRange(0, mc.tex.mipmapLevelCount)
                                                              slices:NSMakeRange(0, TextureTotalSlices(mc.tex))
-@@ -6813,8 +7010,10 @@ bool FloatCopyExact(MTLPixelFormat f) {
+@@ -6813,8 +7071,10 @@ bool FloatCopyExact(MTLPixelFormat f) {
          return mc.tex;
      }
      id<MTLBuffer> staging = nil;
@@ -3759,7 +2835,7 @@ index a106d79..6c06229 100644
          if (!staging) {
              mc.built_submit = ~0ull;
              return nil;
-@@ -6828,7 +7027,14 @@ bool FloatCopyExact(MTLPixelFormat f) {
+@@ -6828,7 +7088,14 @@ bool FloatCopyExact(MTLPixelFormat f) {
          const uint32_t w = std::max(1u, img.width >> m), h = std::max(1u, img.height >> m);
          id<MTLTexture> src = srcs[m];
          if (packed) {
@@ -3775,7 +2851,7 @@ index a106d79..6c06229 100644
              continue;
          }
          if (!src || src.sampleCount > 1 || src.width < w || src.height < h) continue;
-@@ -7834,6 +8040,16 @@ uint64_t CmaskSliceBytesOf(const ColorTarget& c) {
+@@ -7834,6 +8101,16 @@ uint64_t CmaskSliceBytesOf(const ColorTarget& c) {
      return tile_max ? (uint64_t)(tile_max + 1u) * 128ull : 0;
  }
  
@@ -3792,7 +2868,7 @@ index a106d79..6c06229 100644
  // seq (optional): the command buffer the clear belongs to. slice / slice_bytes: the draw's
  // slice of an array whose metadata holds slice_bytes per slice (0: not known, one slice).
  // The clear covers cleared_bytes / slice_bytes slices from the base. That count does not depend on
-@@ -8014,8 +8230,9 @@ void RememberPipeline(uint64_t stable) {
+@@ -8014,8 +8291,9 @@ void RememberPipeline(uint64_t stable) {
      d.vertexFunction = PipelineFn(vs);
      d.fragmentFunction = ps ? PipelineFn(ps) : nil;
      // the shaders' MSL hashes, for profilers and GPU captures (as the compute pipelines' label)
@@ -3804,7 +2880,7 @@ index a106d79..6c06229 100644
      for (int i = 0; i < 8; ++i) {
          if (!color_fmt[i]) continue;
          MTLRenderPipelineColorAttachmentDescriptor* ca = d.colorAttachments[i];
-@@ -9038,6 +9255,157 @@ bool ArgsPatchAvailable() {
+@@ -9038,6 +9316,157 @@ bool ArgsPatchAvailable() {
  // Without the kernel the copy is made on the CPU from the final record (counted as on the CPU). A
  // record that pending GPU work writes, or one that cannot be copied (no arena memory), is used as
  // it is and counted ("record offsets unchecked"): such a draw is never skipped for this.
@@ -3962,7 +3038,7 @@ index a106d79..6c06229 100644
  void IndirectRecordOffsets(const DrawArgs& a, uint32_t vertex_offset, uint32_t instance_offset, __strong id<MTLBuffer>* buf,
                             uint64_t* off) {
      const uint32_t n = a.indexed ? 5 : 4;
-@@ -9841,6 +10209,51 @@ void DumpAfterWork(id<MTLTexture> rt, const char* what) {
+@@ -9841,6 +10270,51 @@ void DumpAfterWork(id<MTLTexture> rt, const char* what) {
      if (!WriteTexturePng(rt, path)) fprintf(stderr, "[gnm-draw] dump draw: cannot write %s\n", path);
  }
  
@@ -4014,7 +3090,7 @@ index a106d79..6c06229 100644
  // PS4_GNM_DUMP_RT=<present index>: write every GPU color target as PNG (debugging)
  // traced indirect draws: argument address and a label, printed with their final arguments
  // when the targets are dumped (after the GPU finished the frame)
-@@ -12319,6 +12732,7 @@ void EncodeTessDraw(DrawRec& r) {
+@@ -12319,6 +12793,7 @@ void EncodeTessDraw(DrawRec& r) {
          if (!c.enabled || !(mrt_mask & (1u << i))) continue;
          if (!c.mtl_format) continue;
          if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
@@ -4022,7 +3098,15 @@ index a106d79..6c06229 100644
          RegisterDcc(c);
          const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                     BackendHas(kGnmCapCompute | kGnmCapCopies) &&
-@@ -12785,6 +13199,7 @@ void EncodeGsDraw(DrawRec& r) {
+@@ -12385,6 +12860,7 @@ void EncodeTessDraw(DrawRec& r) {
+         }
+         if (t && (!samples || t.sampleCount == samples)) {
+             SyncDepthSibling(db, t);
++            SyncDepthExtentSibling(db, t); // NHL24 fix 36
+             samples = (uint32_t)t.sampleCount;
+             key.depth = t;
+             key.depth_slice = t.textureType == MTLTextureType2DArray
+@@ -12785,6 +13261,7 @@ void EncodeGsDraw(DrawRec& r) {
          if (!c.enabled || !(mrt_mask & (1u << i))) continue;
          if (!c.mtl_format) continue;
          if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
@@ -4030,7 +3114,15 @@ index a106d79..6c06229 100644
          RegisterDcc(c);
          const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                     BackendHas(kGnmCapCompute | kGnmCapCopies) &&
-@@ -13717,6 +14132,7 @@ void DrawEncode(DrawRec& r) {
+@@ -12851,6 +13328,7 @@ void EncodeGsDraw(DrawRec& r) {
+         }
+         if (t && (!samples || t.sampleCount == samples)) {
+             SyncDepthSibling(db, t);
++            SyncDepthExtentSibling(db, t); // NHL24 fix 36
+             samples = (uint32_t)t.sampleCount;
+             key.depth = t;
+             key.depth_slice = t.textureType == MTLTextureType2DArray
+@@ -13717,6 +14195,7 @@ void DrawEncode(DrawRec& r) {
                  continue;
              }
              if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
@@ -4038,7 +3130,15 @@ index a106d79..6c06229 100644
              RegisterDcc(c);
              const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                         BackendHas(kGnmCapCompute | kGnmCapCopies) &&
-@@ -14271,6 +14687,8 @@ void DrawEncode(DrawRec& r) {
+@@ -13808,6 +14287,7 @@ void DrawEncode(DrawRec& r) {
+                         regs[0xA200] & 1, regs[0xA200], regs[0xA10B], regs[0xA10C], regs[0xA10D], db.stencil_clear_enable);
+             if (t && (samples <= 1 || t.sampleCount == samples)) {
+                 SyncDepthSibling(db, t);
++                SyncDepthExtentSibling(db, t); // NHL24 fix 36
+                 samples = std::max(samples, (uint32_t)t.sampleCount);
+                 key.depth = t;
+                 key.depth_slice = t.textureType == MTLTextureType2DArray
+@@ -14271,6 +14751,8 @@ void DrawEncode(DrawRec& r) {
          if (S.be->OpenEncoder() == GnmEncoder::Render) {
              key.has_hazard = HasPassAttachmentHazard(S.pass, vs, vs_flat, ps, ps_flat);
          }
@@ -4047,7 +3147,7 @@ index a106d79..6c06229 100644
          if (!BeginPass(key, clr, hold, true, allow_depth_omit)) {
              NoteSkip(SkipReason::PassBegin);
              return;
-@@ -14473,6 +14891,10 @@ void DrawEncode(DrawRec& r) {
+@@ -14473,6 +14955,10 @@ void DrawEncode(DrawRec& r) {
              wr.b = ps_addr;
              wr.n = args.count;
              wr.inst = inst;
@@ -4058,7 +3158,7 @@ index a106d79..6c06229 100644
              LogWork(wr);
          }
          if (trace)
-@@ -14491,6 +14913,15 @@ void DrawEncode(DrawRec& r) {
+@@ -14491,6 +14977,15 @@ void DrawEncode(DrawRec& r) {
              snprintf(what, sizeof(what), "ps%llx_rt%llx", (unsigned long long)ps_addr, (unsigned long long)rs.color[0].address);
              DumpAfterWork(key.color[0], what);
          }
@@ -4074,7 +3174,7 @@ index a106d79..6c06229 100644
          if (trace) {
              fprintf(stderr, "[gnm-trace] %s\n", desc);
              if (indirect) {
-@@ -14631,6 +15062,115 @@ void GmCommandBufferFailed(const std::vector<std::shared_ptr<GmTicket>>& tickets
+@@ -14631,6 +15126,115 @@ void GmCommandBufferFailed(const std::vector<std::shared_ptr<GmTicket>>& tickets
      GmNotify();
  }
  
@@ -4190,7 +3290,7 @@ index a106d79..6c06229 100644
  // Binds and encodes one dispatch of r's shader: on `forced` (a re-run on the second queue) or on
  // the open compute encoder (nil). args: indirect arguments to dispatch with instead of r's size
  // (a guest memory pass: the gate's). tex_out: records the textures bound; tex_in: binds these
-@@ -14644,7 +15184,21 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+@@ -14644,7 +15248,21 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
      if (!forced && labels && S.be->OpenEncoder() == GnmEncoder::Compute) S.be->EndEncoder();
      if (!forced) ComputeEncoder();
      const GnmComputeSink enc{S.be.get(), forced}; // forced: a queue2 encoder; nil: the backend's
@@ -4212,7 +3312,7 @@ index a106d79..6c06229 100644
      if (!forced && labels)
          S.be->SetEncoderLabel([NSString stringWithFormat:@"CS 0x%llx %ux%ux%u x %lux%lux%lu%s", (unsigned long long)r.addr, r.dim_x,
                                                 r.dim_y, r.dim_z, (unsigned long)tg.width, (unsigned long)tg.height,
-@@ -14682,6 +15236,9 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+@@ -14682,6 +15300,9 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
      }
      if (args) {
          enc.DispatchIndirect(args, args_off, tg);
@@ -4222,7 +3322,7 @@ index a106d79..6c06229 100644
      } else if (r.indirect_addr) {
          id<MTLBuffer> ab;
          uint64_t off;
-@@ -14696,6 +15253,15 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+@@ -14696,6 +15317,15 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
          enc.Dispatch(MTLSizeMake(r.dim_x, r.dim_y, r.dim_z), tg);
      }
      if (!forced) S.pending = true;
@@ -4238,7 +3338,7 @@ index a106d79..6c06229 100644
      // the dispatch is encoded: its buffer stores happen. A guest memory dispatch's stores happen
      // only if its pass ran (the gate's verdict): GmRunSync and GmDispatchFast hand them on then.
      if (!r.cs->info.uses_guest_memory) FlushBufferStores();
-@@ -15332,7 +15898,7 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
+@@ -15332,7 +15962,7 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
      if (cs->bg_pso_started) return;
      cs->bg_pso_started = true;
      const std::shared_ptr<ps4gnm_kernels::Job> kjob = cs->kjob;
@@ -4247,7 +3347,7 @@ index a106d79..6c06229 100644
      const bool store = cs->lib_stage == ps4gnm_lib_store::kKernel;
      const ps4gnm_lib_store::Key lib_key = cs->lib_key;
      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-@@ -15344,7 +15910,8 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
+@@ -15344,7 +15974,8 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
          MTLComputePipelineDescriptor* cpd = [MTLComputePipelineDescriptor new];
          cpd.computeFunction = fn;
          if (wg > 0 && wg <= 1024) cpd.maxTotalThreadsPerThreadgroup = (NSUInteger)wg;
@@ -4257,7 +3357,7 @@ index a106d79..6c06229 100644
          const uint64_t ck[2] = {msl_hash, wg};
          const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
          ps4gnm_pso_archive::Attach(cpd);
-@@ -15503,6 +16070,54 @@ static MainMark Now() {
+@@ -15503,6 +16134,54 @@ static MainMark Now() {
      bool operator!=(const MainMark& o) const { return memcmp(v, o.v, sizeof(v)) != 0; }
  };
  
@@ -4312,7 +3412,7 @@ index a106d79..6c06229 100644
  void DispatchEncode(DispatchRec*& rp) {
      const AliasJob alias_job;
      DispatchRec& r = *rp;
-@@ -15576,7 +16191,7 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -15576,7 +16255,7 @@ void DispatchEncode(DispatchRec*& rp) {
              // Names the kernel by its MSL hash (<hash>.metal in the MSL cache) in Instruments' Shader
              // Timeline and GPU captures, which otherwise show every guest shader as "main0".
              // Binary archive lookups ignore pipeline labels.
@@ -4321,7 +3421,7 @@ index a106d79..6c06229 100644
              const uint64_t ck[2] = {cs->msl_hash, wg};
              const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
              ps4gnm_pso_archive::Attach(cpd);
-@@ -15621,6 +16236,7 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -15621,6 +16300,7 @@ void DispatchEncode(DispatchRec*& rp) {
          // Metadata clears (CMASK/HTILE written by a compute shader): track instead of running
          // (shadPS4 Rasterizer::IsComputeMetaClear)
          std::vector<uint32_t>& flat = r.flat;
@@ -4329,7 +3429,7 @@ index a106d79..6c06229 100644
          // HLE buffer copy compute shader (shadPS4 ExecuteCopyShaderHLE, pgm_hash 0xfefebf9f /
          // msl_hash 0xbbefe89a74224c0c): copies slices of a source buffer into a destination buffer
          // via a 12-byte-stride control buffer ({dst_idx, src_idx, end}). Running it as a translated
-@@ -15928,6 +16544,8 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -15928,6 +16608,8 @@ void DispatchEncode(DispatchRec*& rp) {
          wr.inst = dim_y;
          wr.extra = dim_z;
          wr.dispatch = true;
@@ -4338,7 +3438,7 @@ index a106d79..6c06229 100644
          wr.pgm = cs->info.pgm_hash;
          wr.gm = cs->info.uses_guest_memory ? (ticket ? 2 : 1) : 0;
          wr.ticket = ticket;
-@@ -16362,7 +16980,31 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
+@@ -16362,7 +17044,31 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
          static const bool async_no_fence = getenv("PS4_GNM_ASYNC_NO_FENCE") != nullptr;
          static const bool writeback_all = getenv("PS4_GNM_WRITEBACK_ALL") != nullptr;
          const bool no_fence_wait = !async_no_fence && !g_gpu_fence_state.CanSkipPresentDrain();
@@ -4370,6 +3470,1260 @@ index a106d79..6c06229 100644
          if (writeback_all) { // experiment: make every GPU surface CPU-visible
              WaitAll();
              TextureCache* tc = S.tex;
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
+index bacb1b1..159ecab 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_loop_budget.h
+@@ -6,7 +6,9 @@
+ // loop iterations; a loop that finds it used up is left, and the shader is named in the log.
+ #pragma once
+ 
++#include <ctype.h>
+ #include <stdint.h>
++#include <stdlib.h>
+ #include <stdio.h>
+ 
+ #include <string>
+@@ -16,7 +18,9 @@ namespace ps4gnm {
+ 
+ // shortcut: one fixed budget per invocation, far above what the shaders seen so far need; a title
+ // that legitimately loops longer needs PS4_GNM_LOOP_BUDGET (0: no budget).
+-constexpr uint32_t kShaderLoopBudget = 1u << 16;
++// NHL24 goal3: 1<<16 let PS 0xf1bc8000 (loop count from a garbage cb dword at goal celebrations) run
++// 1080p x 65536 steps = a 9 s GPU hang; 1024 keeps such a frame short. 0 via env = no budget.
++constexpr uint32_t kShaderLoopBudget = 1024;
+ 
+ // msl (as SPIRV-Cross writes it: braces on their own lines) with the budget added to every loop.
+ // log: also report an exhausted budget with os_log (compile with enableLogging). Loops with a
+@@ -43,14 +47,8 @@ inline std::string AddLoopBudget(const std::string& msl, uint32_t budget, bool l
+     std::vector<std::string> add(lines.size()); // appended after line i
+     std::vector<std::string> before(lines.size());
+     unsigned loops = 0; // numbered in source order, to name the one that ran out
+-    size_t function_open = 0; // the "{" in column 0 of the current top-level block
+-    bool declared[2] = {};
+     for (size_t i = 0; i + 1 < lines.size(); ++i) {
+-        if (lines[i] == "{") {
+-            function_open = i;
+-            declared[0] = declared[1] = false;
+-            continue;
+-        }
++        if (lines[i] == "{") continue;
+         const std::string head = code(i);
+         if (head != "do" && head.rfind("for (", 0) != 0 && head.rfind("while (", 0) != 0) continue;
+         if (code(i + 1) != "{") continue; // the "while (...);" closing a do loop
+@@ -63,12 +61,30 @@ inline std::string AddLoopBudget(const std::string& msl, uint32_t budget, bool l
+             if (lines[end].find("threadgroup_barrier(") != std::string::npos) sync = true;
+             if (code(end).rfind("switch (", 0) == 0) has_switch = true;
+         }
+-        const std::string var = sync ? "ps4SyncBudget" : "ps4LoopBudget";
+-        if (!declared[sync]) {
+-            add[function_open] += "    uint " + var + " = " + std::to_string(budget) + "u;\n";
+-            declared[sync] = true;
+-        }
++        // NHL24 fix 34: one counter PER LOOP, set when the loop is entered. With one counter per
++        // invocation (before), fix 19's budget of 1024 was shared by all loops of a shader: lighting
++        // and hair shaders with several (nested) loops legitimately need more in total, so their
++        // later loops were skipped and the pixel came out as garbage (NaN "snow" dots, mem33:
++        // 26 shaders logged "exhausted"). A runaway loop is still cut after `budget` steps.
+         const unsigned loop = loops++;
++        const std::string var = std::string(sync ? "ps4SyncBudget" : "ps4LoopBudget") + std::to_string(loop);
++        // A loop whose first test is against a literal ("if (!(_163 < 4096u))", e.g. a 4096-sample
++        // lighting LUT) runs exactly that often: it gets that many steps, so it is never cut short.
++        uint32_t steps = budget;
++        for (size_t k = i + 2; k < end && k < i + 5; ++k) {
++            const std::string c = code(k);
++            if (c.rfind("if (!(", 0) != 0) continue;
++            const size_t lt = c.find(" < ");
++            if (lt == std::string::npos) break;
++            size_t d = lt + 3, n = 0;
++            while (d + n < c.size() && isdigit((unsigned char)c[d + n])) ++n;
++            if (n && n <= 9 && c.compare(d + n, 4, "u))") == 0) {
++                const unsigned long lit = strtoul(c.substr(d, n).c_str(), nullptr, 10);
++                if (lit + 2 > steps && lit <= (1u << 20)) steps = (uint32_t)lit + 2;
++            }
++            break;
++        }
++        before[i] += "uint " + var + " = " + std::to_string(steps) + "u;\n";
+         std::string check = "if (" + var + " <= 1u) { ";
+         if (log) {
+             char msg[112];
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
+index 3a41ebd..e2cac13 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
+@@ -291,6 +291,16 @@ static bool PendingLabelValue(uint64_t addr, int queue, uint32_t *out, int *ring
+     return true;
+ }
+ 
++// PS4_GFX_WAIT_TRACE: GPU writes of the 0xcafebabe marker NHL 24 (Frostbite) waits on.
++static void TraceMarkerWrite(const char *kind, uint64_t addr, uint32_t v) {
++    static int trace = -1;
++    if (trace < 0) trace = getenv("PS4_GFX_WAIT_TRACE") != NULL;
++    static std::atomic<uint64_t> n{0};
++    if (trace && v == 0xcafebabeu && n.fetch_add(1) < 200)
++        fprintf(stderr, "[gfx-mark] %s queue=%d ring=%d addr=0x%llx\n", kind, t_cp_queue, t_cp_ring,
++                (unsigned long long)addr);
++}
++
+ static void HandleEventWriteEop(GuestContext *ctx, const uint32_t *p, uint32_t payload_dw, uint32_t irq_id) {
+     if (payload_dw < 4) return;
+     const uint64_t addr = (uint64_t)p[1] | ((uint64_t)(p[2] & 0xFFFFu) << 32);
+@@ -298,6 +308,7 @@ static void HandleEventWriteEop(GuestContext *ctx, const uint32_t *p, uint32_t p
+     const uint32_t data_sel = (p[2] >> 29) & 0x7u;
+     const uint32_t data_lo = p[3];
+     const uint32_t data_hi = payload_dw >= 5 ? p[4] : 0;
++    TraceMarkerWrite("EOP", addr, data_lo);
+ 
+     // End of pipe: performed when all GPU work submitted before it has completed.
+     const int queue = CpQueue();
+@@ -330,6 +341,7 @@ static void HandleReleaseMem(GuestContext *ctx, const uint32_t *p, uint32_t payl
+     const uint64_t addr = (uint64_t)p[2] | ((uint64_t)p[3] << 32);
+     const uint32_t data_lo = p[4];
+     const uint32_t data_hi = payload_dw >= 6 ? p[5] : 0;
++    TraceMarkerWrite("RELEASE_MEM", addr, data_lo);
+ 
+     const int queue = CpQueue();
+     NoteGpuFenceData(ctx, addr, data_sel);
+@@ -359,6 +371,7 @@ static void HandleEventWriteEos(GuestContext *ctx, const uint32_t *p, uint32_t p
+     if (command == 2) {
+         const uint32_t lo = p[3];
+         const uint32_t hi = payload_dw >= 5 ? p[4] : 0;
++        TraceMarkerWrite("EOS", addr, lo);
+         const uint32_t sel = payload_dw >= 5 ? kDataSel64 : kDataSel32;
+         const int queue = CpQueue();
+         NoteGpuFenceData(ctx, addr, sel);
+@@ -406,6 +419,7 @@ static void HandleWriteData(GuestContext *ctx, const uint32_t *p, uint32_t paylo
+     }
+     const uint64_t dst_addr = (uint64_t)p[1] | ((uint64_t)p[2] << 32);
+     const uint32_t ndw = payload_dw - 3;
++    if (ndw) TraceMarkerWrite("WRITE_DATA", dst_addr, p[3]);
+     if (ndw == 0) return;
+     // A label (EOP / RELEASE_MEM / EOS) of this queue that is still pending writes its value when the
+     // GPU work before it completes. A WRITE_DATA that follows it in the ring (the guest signals a
+@@ -668,6 +682,19 @@ static void HandleDmaData(GuestContext *ctx, const uint32_t *p, uint32_t payload
+ static int g_gnm_stats = -1;
+ static std::atomic<uint64_t> g_gnm_hist[256];
+ 
++// Predication diagnostics (NHL 24 GPU hang): the runtime ignores SET_PREDICATION (0x20) and the
++// type-3 header's predicate bit; log the first ones seen so a run shows whether a game uses them.
++static void NotePredication(const char *queue, uint32_t header, const uint32_t *payload, uint32_t payload_dw) {
++    const uint32_t opcode = (header >> 8) & 0xFF;
++    if (opcode != 0x20 && !(header & 1)) return;
++    static std::atomic<int> n{0};
++    const int k = n.fetch_add(1, std::memory_order_relaxed);
++    if (k < 20 || (k & (k - 1)) == 0)
++        fprintf(stderr, "[ps4-gnm] predication #%d (%s): op 0x%02x pred-bit %u payload %08x %08x %08x\n", k + 1, queue,
++                opcode, header & 1, payload_dw > 0 ? payload[0] : 0, payload_dw > 1 ? payload[1] : 0,
++                payload_dw > 2 ? payload[2] : 0);
++}
++
+ static void EnsureRegDefaults() {
+     static std::once_flag s_regs_init;
+     std::call_once(s_regs_init, []() {
+@@ -766,6 +793,10 @@ static void DumpShadersForDraw(GuestContext *ctx, const char *draw, bool compute
+     bool Done() const { return stack.empty(); }
+ };
+ 
++// A type-3 NOP whose count field is 0x3FFF (0xffff1000, Mesa's PKT3_NOP_PAD) is a one-dword
++// filler: the CP skips just the header. Frostbite pads compute rings with it before each IB.
++static inline bool IsNopPad(uint32_t header) { return header == 0xffff1000u; }
++
+ static std::atomic<bool> s_logged_ce{false};
+ 
+ // Runs the CE until it blocks on WAIT_ON_DE_COUNTER_DIFF (unless `force`) or finishes.
+@@ -779,7 +810,7 @@ static bool RunCe(GuestContext *ctx, CeState &ce, bool force) {
+             continue;
+         }
+         const uint32_t header = f.words[f.pc];
+-        if ((header >> 30) != 3) {
++        if ((header >> 30) != 3 || IsNopPad(header)) {
+             f.pc++;
+             continue;
+         }
+@@ -960,6 +991,7 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
+             if (pc + 4 <= dcb_dw) {
+                 const uint64_t addr = (uint64_t)dcb_words[pc + 1] | ((uint64_t)dcb_words[pc + 2] << 32);
+                 const uint32_t val = dcb_words[pc + 3];
++                TraceMarkerWrite("ABCDEF", addr, val);
+                 WriteFenceData(ctx, addr, kDataSel32, val, 0);
+             }
+             if (is_eop) {
+@@ -971,6 +1003,10 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
+         }
+         uint32_t type = (header >> 30) & 0x3;
+ 
++        if (IsNopPad(header)) {
++            st.frames.back().pc = pc + 1;
++            continue;
++        }
+         if (type == 3) {
+             uint32_t opcode = (header >> 8) & 0xFF;
+             uint32_t payload_dw = ((header >> 16) & 0x3FFF) + 1;
+@@ -982,6 +1018,22 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
+ 
+             // PS4_GNM_STATS=1: histogram of type-3 opcodes, printed every 600 submits.
+             if (g_gnm_stats) g_gnm_hist[opcode]++;
++            NotePredication("gfx", header, payload, payload_dw);
++            {
++                static int s_tr = -1, s_n = 0;
++                if (s_tr < 0) { const char *e = getenv("PS4_GFX_WAIT_TRACE"); s_tr = (e && *e && *e != '0'); }
++                if (s_tr && s_n < 300) {
++                    for (uint32_t i = 0; i < payload_dw && i < 16; i++) {
++                        if (payload[i] == 0xcafebabeu) {
++                            s_n++;
++                            fprintf(stderr, "[gfx-cafe] depth=%d pc=%u op=0x%02x n=%u:", depth, pc, opcode, payload_dw);
++                            for (uint32_t k = 0; k < payload_dw && k < 8; k++) fprintf(stderr, " %08x", payload[k]);
++                            fprintf(stderr, "\n");
++                            break;
++                        }
++                    }
++                }
++            }
+ 
+             switch (opcode) {
+             case PM4_OP_SET_CONFIG_REG: ApplySetReg(0x2000, payload, payload_dw); break;
+@@ -1269,7 +1321,7 @@ explicit QueueScope(int ring) {
+             pk.step = header ? (((header >> 16) & 0x3FFF) + 2) : 1;
+             return;
+         }
+-        if (type != 3) {
++        if (type != 3 || IsNopPad(header)) {
+             pk.step = 1;
+             return;
+         }
+@@ -1278,6 +1330,18 @@ explicit QueueScope(int ring) {
+         if (f.pc + 1 + payload_dw > f.dw) return; // truncated: step 0 drops the rest
+         const uint32_t *payload = &f.words[f.pc + 1];
+         pk.step = 1 + payload_dw;
++        NotePredication("compute", header, payload, payload_dw);
++        {
++            static int s_trace = -1;
++            static std::atomic<int> s_n{0};
++            if (s_trace < 0) { const char *e = getenv("PS4_GFX_WAIT_TRACE"); s_trace = (e && *e && *e != '0'); }
++            if (s_trace && s_n.fetch_add(1) < 3000) {
++                fprintf(stderr, "[cq-pkt] slot=%u depth=%d pc=%u op=0x%02x n=%u p0=%08x p1=%08x p2=%08x p3=%08x p4=%08x\n",
++                        slot, depth, f.pc, opcode, payload_dw, payload_dw > 0 ? payload[0] : 0,
++                        payload_dw > 1 ? payload[1] : 0, payload_dw > 2 ? payload[2] : 0,
++                        payload_dw > 3 ? payload[3] : 0, payload_dw > 4 ? payload[4] : 0);
++            }
++        }
+         switch (opcode) {
+         case PM4_OP_RELEASE_MEM:
+             if (!g_min_barriers) ps4draw::ComputeBarrier(ps4draw::kQueueCompute);
+@@ -1520,6 +1584,40 @@ static void RunGfxQueue(bool force) {
+                 g_gfx.suspends++;
+                 const GfxStream::Frame &wf = g_gfx.cur.frames.back();
+                 g_gfx.flip_wait = ps4_videoout_is_flip_label(WaitPollAddress(&wf.words[wf.pc]));
++                {
++                    static int trace = -1;
++                    if (trace < 0) trace = getenv("PS4_GFX_WAIT_TRACE") != NULL;
++                    static uint64_t traced = 0;
++                    // the last waited addresses: report the ones written later (by the CPU or anything)
++                    static uint64_t recent_addr[32], recent_t[32];
++                    static uint32_t recent_ref[32];
++                    static unsigned recent_n = 0;
++                    if (trace && ctx) {
++                        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                        for (unsigned i = 0; i < 32; i++) {
++                            const uint64_t ra = recent_addr[i];
++                            if (!ra || ra + 4 > ctx->mem_size) continue;
++                            if (*(uint32_t *)(ctx->mem_base + ra) == recent_ref[i]) {
++                                fprintf(stderr, "[gfx-late] addr=0x%llx reached 0x%x %.1f ms after the wait began\n",
++                                        (unsigned long long)ra, recent_ref[i], (now - recent_t[i]) / 1e6);
++                                recent_addr[i] = 0;
++                            }
++                        }
++                        const uint32_t *w0 = &wf.words[wf.pc];
++                        const unsigned k = recent_n++ % 32;
++                        recent_addr[k] = WaitPollAddress(w0);
++                        recent_ref[k] = w0[4];
++                        recent_t[k] = now;
++                    }
++                    if (trace && traced++ < 200) {
++                        const uint32_t *w = &wf.words[wf.pc];
++                        const uint64_t a = WaitPollAddress(w);
++                        const uint32_t cur = (a && ctx && a + 4 <= ctx->mem_size) ? *(uint32_t *)(ctx->mem_base + a) : 0xdeadbeefu;
++                        fprintf(stderr, "[gfx-wait] #%llu ctl=0x%x addr=0x%llx ref=0x%x mask=0x%x cur=0x%x flip=%d\n",
++                                (unsigned long long)g_gfx.suspends, w[1], (unsigned long long)a, w[4], w[5], cur,
++                                (int)g_gfx.flip_wait);
++                    }
++                }
+                 // Stored for every new suspension: a resume after a release does not clear it.
+                 g_flip_wait_suspended.store(g_gfx.flip_wait, std::memory_order_release);
+                 if (g_gfx.flip_wait)
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
+index 6520b00..0e5f542 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
+@@ -939,6 +939,7 @@ public:
+     // Find a BC mip chain produced as one RGBA32Uint target per level (one texel per block).
+     uint32_t FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
+                                   uint64_t* addrs = nullptr) const;
++    mutable std::unordered_set<uint64_t> logged_packed_; // PS4_GNM_LOG_PACKED, once per address
+     // Version of a GPU-owned color surface for derived copies; zero means it cannot be reused.
+     std::pair<uint64_t, uint64_t> ColorTargetVersion(uint64_t address, id<MTLTexture> tex) const;
+     id<MTLTexture> FindDepthTarget(uint64_t address) const;
+@@ -955,6 +956,9 @@ public:
+     // Another depth surface of the same memory, format and size but a different sample count
+     // (PS4 Pro checkerboard rendering uses one buffer as 2x and as 1x depth); nil if none.
+     id<MTLTexture> FindDepthSibling(const DepthTarget& db, id<MTLTexture> self) const;
++    // NHL24 fix 36: the other single-sample 2D textures of the same depth surface (same address,
++    // format and pitch) that differ from `self` only in extent (one Metal texture per extent).
++    void DepthExtentSiblings(const DepthTarget& db, id<MTLTexture> self, std::vector<id<MTLTexture>>* out) const;
+ 
+     // Storage (UAV) image for a T#: a GPU-owned texture (treated like a render target: the
+     // initial contents are loaded from guest memory once, later sampling of the same address
+@@ -1193,6 +1197,11 @@ private:
+ };
+ #endif
+ 
++// NHL24 diag2: Metal aborts (failed assertion) on a texture view whose pixel size differs from
++// its texture's (RGBA16Uint -> RGBA8Unorm). False only for two known uncompressed color formats of
++// different sizes; logs the first refusals. Callers get nil instead of a view.
++bool GnmViewFormatOk(id<MTLTexture> t, MTLPixelFormat view_fmt);
++
+ } // namespace ps4gnm
+ 
+ #endif // PS4_GNM_RESOURCES_H
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
+index fcc3869..ec5e33d 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
+@@ -28,6 +28,7 @@
+ #include <algorithm>
+ 
+ namespace ps4gnm {
++void ps4gnm_watch_cb(id<MTLCommandBuffer> cb, const char* what); // ps4_gnm_backend_metal3.mm
+ 
+ namespace {
+ // The texture cache lock; time spent waiting for it goes to the long-frame breakdown (texlock).
+@@ -1986,7 +1987,7 @@ fragment float4 probe_fs(V v [[stage_in]], texture2d<float> t [[texture(0)]], sa
+         rp.colorAttachments[0].texture = rt;
+         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+-        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLCommandBuffer> cb = [q commandBuffer]; ps4gnm_watch_cb(cb, "side");
+         id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+         [re setRenderPipelineState:pso];
+         [re setFragmentTexture:tex atIndex:0];
+@@ -3449,7 +3450,7 @@ bool VisiblePrefixCovered(uint64_t bytes) {
+ 
+ void TextureCache::DrainQueueLocked() {
+     if (!queue_) return;
+-    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++    id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+     [cb commit];
+     [cb waitUntilCompleted];
+ }
+@@ -3558,7 +3559,15 @@ static uint64_t HashGuestPage(const uint8_t* p, uint64_t n) {
+         return (h ^ v) * 0x9e3779b97f4a7c15ULL;
+     };
+     uint64_t h = n ^ 0x517cc1b727220a95ULL;
+-    const bool full_scan = (n <= 4096);
++    // NHL24 fix 37: Scaleform's glyph caches (R8 256x256 pages, tiled) are written by the CPU while
++    // the UI animates (new score / clock digits); the sparse probes below missed new glyphs for
++    // seconds and the banner text drew stale, garbled bytes that flickered. Small 8-bit textures are
++    // hashed whole (PS4_GNM_FULL_DIGEST_KB, default 128; 0: off).
++    static const uint64_t full_8bit = [] {
++        const char* v = getenv("PS4_GNM_FULL_DIGEST_KB");
++        return (uint64_t)(v ? strtoull(v, nullptr, 10) : 128) * 1024;
++    }();
++    const bool full_scan = (n <= 4096) || (!e->surf.is_block && e->levels == 1 && e->surf.bpp <= 8 && n <= full_8bit);
+     if (full_scan) {
+         uint64_t i = 0;
+         for (; i + 8 <= n; i += 8) {
+@@ -3661,7 +3670,7 @@ static uint64_t HashGuestPage(const uint8_t* p, uint64_t n) {
+         if (!queue_) return false;
+         priv_stg = [device_ newBufferWithBytes:upload length:upload_size options:MTLResourceStorageModeShared];
+         if (!priv_stg) return false;
+-        priv_cb = [queue_ commandBuffer];
++        priv_cb = [queue_ commandBuffer]; ps4gnm_watch_cb(priv_cb, "side");
+         priv_bl = [priv_cb blitCommandEncoder];
+         if (!priv_bl) return false;
+     }
+@@ -3818,6 +3827,51 @@ static uint32_t MaxMips(uint32_t w, uint32_t h, uint32_t d) {
+     return false;
+ }
+ 
++// Bits per pixel of uncompressed color formats; 0 = other (compressed, depth, packed video...).
++static uint32_t ColorFormatBits(MTLPixelFormat f) {
++    switch (f) {
++    case MTLPixelFormatA8Unorm: case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Unorm_sRGB:
++    case MTLPixelFormatR8Snorm: case MTLPixelFormatR8Uint: case MTLPixelFormatR8Sint:
++        return 8;
++    case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Snorm: case MTLPixelFormatR16Uint:
++    case MTLPixelFormatR16Sint: case MTLPixelFormatR16Float: case MTLPixelFormatRG8Unorm:
++    case MTLPixelFormatRG8Unorm_sRGB: case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG8Uint:
++    case MTLPixelFormatRG8Sint: case MTLPixelFormatB5G6R5Unorm: case MTLPixelFormatA1BGR5Unorm:
++    case MTLPixelFormatABGR4Unorm: case MTLPixelFormatBGR5A1Unorm:
++        return 16;
++    case MTLPixelFormatR32Uint: case MTLPixelFormatR32Sint: case MTLPixelFormatR32Float:
++    case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm: case MTLPixelFormatRG16Uint:
++    case MTLPixelFormatRG16Sint: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA8Unorm:
++    case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatRGBA8Snorm: case MTLPixelFormatRGBA8Uint:
++    case MTLPixelFormatRGBA8Sint: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
++    case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRG11B10Float:
++    case MTLPixelFormatRGB9E5Float: case MTLPixelFormatBGR10A2Unorm:
++        return 32;
++    case MTLPixelFormatRG32Uint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRG32Float:
++    case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Uint:
++    case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float:
++        return 64;
++    case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint: case MTLPixelFormatRGBA32Float:
++        return 128;
++    default:
++        return 0;
++    }
++}
++
++bool GnmViewFormatOk(id<MTLTexture> t, MTLPixelFormat view_fmt) {
++    if (!t) return false;
++    const MTLPixelFormat base = t.pixelFormat;
++    if (base == view_fmt) return true;
++    const uint32_t a = ColorFormatBits(base), b = ColorFormatBits(view_fmt);
++    if (!a || !b || a == b) return true; // unknown pairs: unchanged behaviour
++    static std::atomic<uint32_t> refused{0};
++    const uint32_t n = ++refused;
++    if (n <= 20 || (n & (n - 1)) == 0)
++        fprintf(stderr, "[gnm-view] refused texture view #%u: format %u (%u bits) as %u (%u bits), %lux%lu\n", n,
++                (unsigned)base, a, (unsigned)view_fmt, b, (unsigned long)t.width, (unsigned long)t.height);
++    return false;
++}
++
+ static MTLPixelFormat SrgbTwinFormat(MTLPixelFormat f) {
+     switch (f) {
+     case MTLPixelFormatR8Unorm: return MTLPixelFormatR8Unorm_sRGB;
+@@ -3874,7 +3928,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     if (copy_hook_.preserve) {
+         copy_hook_.preserve(copy_hook_.ctx, e->tex, t, sz);
+     } else if (queue_) {
+-        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++        id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+         [bl copyFromTexture:e->tex toTexture:t];
+         [bl endEncoding];
+@@ -3972,13 +4026,13 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     });
+     if (!v || v->write_order <= e->write_order) return;
+     id<MTLTexture> src = v->tex;
+-    if (src.pixelFormat != e->tex.pixelFormat) src = [src newTextureViewWithPixelFormat:e->tex.pixelFormat];
++    if (src.pixelFormat != e->tex.pixelFormat) src = !GnmViewFormatOk(src, (MTLPixelFormat)(e->tex.pixelFormat)) ? nil : [src newTextureViewWithPixelFormat:e->tex.pixelFormat];
+     if (!src) return;
+     const uint32_t layers = (uint32_t)std::min<NSUInteger>(src.depth, e->tex.arrayLength);
+     if (copy_hook_.volume_to_layers) {
+         copy_hook_.volume_to_layers(copy_hook_.ctx, src, e->tex, layers);
+     } else {
+-        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++        id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+         for (uint32_t z = 0; z < layers; ++z)
+             [bl copyFromTexture:src
+@@ -4008,7 +4062,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     id<MTLTexture> volume = GetStorageTexture(img);
+     if (!volume || volume.textureType != MTLTextureType3D) return;
+     TimedLock lk(mutex_);
+-    if (volume.pixelFormat != layers.pixelFormat) layers = [layers newTextureViewWithPixelFormat:volume.pixelFormat];
++    if (volume.pixelFormat != layers.pixelFormat) layers = !GnmViewFormatOk(layers, (MTLPixelFormat)(volume.pixelFormat)) ? nil : [layers newTextureViewWithPixelFormat:volume.pixelFormat];
+     if (layers) CopyLayersToVolumeLocked(layers, volume);
+ }
+ 
+@@ -4017,7 +4071,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+         copy_hook_.layers_to_volume(copy_hook_.ctx, layers, volume);
+         return;
+     }
+-    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++    id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+     for (uint32_t z = 0; z < volume.depth; ++z)
+         [bl copyFromTexture:layers
+@@ -4100,7 +4154,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+                              ((uint32_t)img.view_swizzle.a << 28);
+         if (!e->volume_view || e->volume_key != key) {
+             RetireLocked(e->volume_view);
+-            e->volume_view = [e->volume newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
++            e->volume_view = !GnmViewFormatOk(e->volume, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [e->volume newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
+                                                           textureType:MTLTextureType3D
+                                                                levels:NSMakeRange(0, 1)
+                                                                slices:NSMakeRange(0, 1)
+@@ -4203,7 +4257,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+                     UpgradeEntryUsageLocked(e, MTLTextureUsagePixelFormatView);
+                 }
+                 ReleaseTextureLocked(AliasCopy(e)); // a copy this view replaces
+-                e->alias = [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
++                e->alias = !GnmViewFormatOk(e->tex, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
+                                                      textureType:(MTLTextureType)img.mtl_texture_type
+                                                           levels:NSMakeRange(0, alias_levels)
+                                                           slices:NSMakeRange(first_slice, alias_slices)
+@@ -4229,7 +4283,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+             if (copy_hook_.copy) {
+                 copy_hook_.copy(copy_hook_.ctx, e->tex, copy, sz);
+             } else {
+-                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++                id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+                 id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                 [bl copyFromTexture:e->tex
+                         sourceSlice:0
+@@ -4248,7 +4302,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+                 if (copy_hook_.copy) {
+                     copy_hook_.copy(copy_hook_.ctx, prefix->tex, copy, psz);
+                 } else {
+-                    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++                    id<MTLCommandBuffer> cb = [queue_ commandBuffer]; ps4gnm_watch_cb(cb, "side");
+                     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                     [bl copyFromTexture:prefix->tex
+                             sourceSlice:0
+@@ -4267,7 +4321,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+             e->alias_prefix = prefix_tex;
+             e->alias_prefix_generation = prefix ? prefix->generation : ~0ull;
+             ReleaseTextureLocked(AliasCopy(e)); // the copy this one replaces
+-            e->alias = [copy newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
++            e->alias = !GnmViewFormatOk(copy, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [copy newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format
+                                                textureType:MTLTextureType2D
+                                                     levels:NSMakeRange(0, 1)
+                                                     slices:NSMakeRange(0, 1)
+@@ -4482,7 +4536,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+             id<MTLTexture> attachment = e->tex;
+             if (twin) {
+                 if (!e->color_twin)
+-                    e->color_twin = [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)cb.mtl_format];
++                    e->color_twin = !GnmViewFormatOk(e->tex, (MTLPixelFormat)((MTLPixelFormat)cb.mtl_format)) ? nil : [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)cb.mtl_format];
+                 if (!e->color_twin) return nil;
+                 attachment = e->color_twin;
+             }
+@@ -4608,6 +4662,7 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     e->samples = db.num_samples;
+     e->levels = 1;
+     e->size = (uint64_t)db.slice_bytes * db.num_slices;
++    e->surf.pitch = db.pitch; // NHL24 fix 36: DepthExtentSiblings
+     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+     td.textureType = db.num_samples > 1 ? MTLTextureType2DMultisample
+                                         : (db.num_slices > 1 ? MTLTextureType2DArray : MTLTextureType2D);
+@@ -4766,21 +4821,62 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     return levels;
+ }
+ 
++// NHL24 fix 35: a block target's width/height for a level of `want` blocks: exact, or for arrays a
++// target padded up to 4 blocks when the level has fewer
++static bool BlockDimOk(uint32_t have, uint32_t want, bool padded_ok) {
++    return have == want || (padded_ok && want < 4 && have >= want && have <= 4);
++}
++
+ uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
+                                             uint64_t* addrs) const {
+-    if (!img.pixel.compressed || img.pixel.bytes_per_block != 16 || img.mtl_texture_type != MTLTextureType2D ||
+-        img.num_samples != 1 || img.tile_mode != TileMode::Thin1DThin || !HintNear(img.address, 1))
++    // PS4Recomp/NHL 24: 8-byte blocks (BC1/BC4 written as RG32Uint) and tiled layouts too: the gear
++    // and crowd textures are compressed on the GPU at load (2D-thin BC1). PS4_GNM_NO_PACKED_EXT=1: the
++    // original RGBA32Uint/Thin1DThin-only rule.
++    static const bool ext = !getenv("PS4_GNM_NO_PACKED_EXT");
++    static const bool log_packed = getenv("PS4_GNM_LOG_PACKED") != nullptr;
++    const uint32_t bpb = img.pixel.bytes_per_block;
++    const MTLPixelFormat block_fmt = bpb == 8 ? MTLPixelFormatRG32Uint : MTLPixelFormatRGBA32Uint;
++    // NHL 24 writes BC1 blocks as 16_16_16_16 Uint (RGBA16Uint): any 8-byte uint texel holds a block
++    const auto is_block_fmt = [&](uint32_t f) {
++        return f == (uint32_t)block_fmt || (ext && bpb == 8 && f == (uint32_t)MTLPixelFormatRGBA16Uint);
++    };
++    // NHL24 fix 35: 2D arrays too (the crowd clothing: BC1 arrays of 3-4 layers, one block target per mip
++    // holding every layer). PS4_GNM_NO_PACKED_ARRAY=1: 2D only.
++    static const bool arrays = ext && !getenv("PS4_GNM_NO_PACKED_ARRAY");
++    const bool is_array = img.mtl_texture_type == MTLTextureType2DArray;
++    if (!img.pixel.compressed || (bpb != 16 && !(ext && bpb == 8)) ||
++        !(img.mtl_texture_type == MTLTextureType2D || (arrays && is_array)) ||
++        img.num_samples != 1 || (!ext && img.tile_mode != TileMode::Thin1DThin))
++        return 0;
++    const uint32_t want_layers = is_array ? std::max(1u, img.num_layers) : 1u;
++    if (!HintNear(img.address, 1)) {
++        if (log_packed) {
++            TimedLock lk(mutex_);
++            if (logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
++                fprintf(stderr, "[gnm-packed] 0x%llx %ux%u bc%u tile %u: no GPU surface near\n",
++                        (unsigned long long)img.address, img.width, img.height, bpb, (uint32_t)img.tile_mode);
++        }
+         return 0;
++    }
+     TimedLock lk(mutex_);
+     const auto latest = [&](uint64_t address) {
+         return LastWrittenLocked(address, Entry::Color, [](const Entry*) { return true; });
+     };
+     const Entry* base = latest(img.address);
+-    if (!base || base->mtl_format != MTLPixelFormatRGBA32Uint || !base->write_order) return 0;
++    if (!base || !is_block_fmt(base->mtl_format) || !base->write_order) {
++        if (log_packed && (!base || !base->write_order) && logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
++            fprintf(stderr, "[gnm-packed] 0x%llx %ux%u bc%u tile %u: no GPU-written surface\n",
++                    (unsigned long long)img.address, img.width, img.height, bpb, (uint32_t)img.tile_mode);
++        else if (log_packed && base && base->write_order && logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
++            fprintf(stderr, "[gnm-packed] 0x%llx %ux%u bc%u: GPU surface there is fmt %lu %ux%u, not packed blocks\n",
++                    (unsigned long long)img.address, img.width, img.height, bpb, (unsigned long)base->mtl_format,
++                    base->width, base->height);
++        return 0;
++    }
+     // The Neo alternate layout and bank swizzle affect macro tiles, not Thin1DThin.
+     const SurfaceDesc sd = img.ToSurfaceDesc();
+     SurfaceLayout layout{};
+-    if (sd.layers != 1 || !ComputeSurfaceLayout(sd, &layout) ||
++    if ((!is_array && sd.layers != 1) || !ComputeSurfaceLayout(sd, &layout) ||
+         layout.num_mips > MaxMips(img.width, img.height, 1))
+         return 0;
+     // shortcut: only a complete GPU chain, until GPU/guest composition is supported per mip.
+@@ -4788,14 +4884,28 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+         const uint64_t addr = img.address + layout.mips[m].offset;
+         const Entry* e = m == 0 ? base : latest(addr);
+         const MipLayout& level = layout.mips[m];
+-        if (!e || !e->write_order || e->mtl_format != MTLPixelFormatRGBA32Uint ||
+-            e->tex_type != MTLTextureType2D || e->samples != 1 || e->levels != 1 ||
+-            e->width != (std::max(1u, img.width >> m) + 3) / 4 ||
+-            e->height != (std::max(1u, img.height >> m) + 3) / 4 ||
+-            e->surf.tile_mode != sd.tile_mode || !(e->cb_swizzle == CompMapping{}) ||
++        const uint32_t e_layers = e && e->tex ? (uint32_t)std::max<NSUInteger>(1, e->tex.arrayLength) : 0;
++        if (!e || !e->write_order || !is_block_fmt(e->mtl_format) ||
++            (is_array ? (e->tex_type != MTLTextureType2D && e->tex_type != MTLTextureType2DArray) || e_layers < want_layers
++                      : e->tex_type != MTLTextureType2D) ||
++            e->samples != 1 || e->levels != 1 ||
++            // arrays: the smallest levels (under 4 blocks) are written by a padded 4x4-block target with the
++            // same pitch/height; the copy takes only the blocks the level has (fix 35, dbg fix35 log)
++            !BlockDimOk(e->width, (std::max(1u, img.width >> m) + 3) / 4, is_array) ||
++            !BlockDimOk(e->height, (std::max(1u, img.height >> m) + 3) / 4, is_array) ||
++            e->surf.tile_mode != sd.tile_mode || e->surf.alt_tile != sd.alt_tile || !(e->cb_swizzle == CompMapping{}) ||
+             e->layout.mips[0].pitch != level.pitch ||
+-            e->layout.mips[0].height != level.height || e->size != level.size)
++            e->layout.mips[0].height != level.height || (!is_array && e->size != level.size)) {
++            if (log_packed && logged_packed_.insert(img.address ^ ((uint64_t)img.width << 44) ^ ((uint64_t)bpb << 58) ^ (uint64_t)__LINE__ << 36).second)
++                fprintf(stderr, "[gnm-packed] 0x%llx %ux%u x%u bc%u tile %u: chain breaks at mip %u/%u (%s) e: %ux%u x%u type %lu tile %u pitch %u/%u h %u/%u size %llu/%llu\n",
++                        (unsigned long long)img.address, img.width, img.height, want_layers, bpb, (uint32_t)sd.tile_mode, m,
++                        layout.num_mips, !e ? "no GPU surface" : !is_block_fmt(e->mtl_format) ? "format" : "layout",
++                        e ? e->width : 0, e ? e->height : 0, e_layers, e ? (unsigned long)e->tex_type : 0ul,
++                        e ? (uint32_t)e->surf.tile_mode : 0u, e ? e->layout.mips[0].pitch : 0u, level.pitch,
++                        e ? e->layout.mips[0].height : 0u, level.height, e ? (unsigned long long)e->size : 0ull,
++                        (unsigned long long)level.size);
+             return 0;
++        }
+         TouchLocked(e);
+         srcs[m] = e->tex;
+         if (addrs) addrs[m] = addr;
+@@ -4828,6 +4938,22 @@ static MTLTextureUsage AtomicUsage(uint32_t base_format) {
+     return nil;
+ }
+ 
++void TextureCache::DepthExtentSiblings(const DepthTarget& db, id<MTLTexture> self,
++                                       std::vector<id<MTLTexture>>* out) const {
++    out->clear();
++    if (!self) return;
++    TimedLock lk(mutex_);
++    const uint64_t addr = db.z_read_address ? db.z_read_address : db.stencil_read_address;
++    auto range = entries_.equal_range(addr);
++    for (auto it = range.first; it != range.second; ++it) {
++        const Entry* e = it->second;
++        if (e->kind == Entry::Depth && e->tex && e->tex != self && e->mtl_format == (uint32_t)self.pixelFormat &&
++            e->surf.pitch == db.pitch && e->tex.sampleCount == 1 && e->tex.textureType == MTLTextureType2D &&
++            (e->tex.width != self.width || e->tex.height != self.height))
++            out->push_back(e->tex);
++    }
++}
++
+ id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address) const {
+     TimedLock lk(mutex_);
+     const Entry* e = LastWrittenLocked(address, Entry::Depth, [](const Entry*) { return true; });
+@@ -5135,7 +5261,7 @@ bool RawBlit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> tex, id<MT
+     const bool cube = tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray;
+     const bool is3d = tex.textureType == MTLTextureType3D;
+     const NSUInteger slices = tex.arrayLength * (cube ? 6 : 1);
+-    id<MTLCommandBuffer> cb = [q commandBuffer];
++    id<MTLCommandBuffer> cb = [q commandBuffer]; ps4gnm_watch_cb(cb, "side");
+     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+     NSUInteger off = 0;
+     const bool ds = fmt == kDepth32Float_Stencil8;
+@@ -5429,7 +5555,7 @@ bool SmallTargetTexelsAt(const ColorTarget& c, uint32_t width, uint32_t height,
+         const uint32_t storage_key = img.pixel.mtl_format ^ (0x80000000u) ^ ((uint32_t)e->tex.textureType << 12) ^
+                                      (uint32_t)e->tex.arrayLength;
+         if (!e->alias || e->alias_key != storage_key) {
+-            id<MTLTexture> v = [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format];
++            id<MTLTexture> v = !GnmViewFormatOk(e->tex, (MTLPixelFormat)((MTLPixelFormat)img.pixel.mtl_format)) ? nil : [e->tex newTextureViewWithPixelFormat:(MTLPixelFormat)img.pixel.mtl_format];
+             if (v) {
+                 ReleaseTextureLocked(AliasCopy(e));
+                 e->alias = v;
+@@ -5515,7 +5641,7 @@ static bool ReadTextureBytes(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTex
+         return true;
+     }
+     id<MTLBuffer> buf = [dev newBufferWithLength:out->size() options:MTLResourceStorageModeShared];
+-    id<MTLCommandBuffer> cb = [q commandBuffer];
++    id<MTLCommandBuffer> cb = [q commandBuffer]; ps4gnm_watch_cb(cb, "side");
+     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+     [bl copyFromTexture:tex
+                      sourceSlice:slice
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
+index a2febd1..946600d 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
+@@ -14,7 +14,14 @@
+         if (pixel_format == 0x80000000u) lin = MTLPixelFormatBGRA8Unorm;
+         else if (pixel_format == 0x80002200u) lin = MTLPixelFormatRGBA8Unorm;
+     }
+-    const bool swap_rb = f == MTLPixelFormatRGB10A2Unorm && (pixel_format & 0xFF000000u) == 0x88000000u;
++    // The target holds the display buffer's bytes in memory order; VideoOut's pixel format says
++    // which byte is red. A8R8G8B8 (0x80000000) is B,G,R,A in memory, A8B8G8R8 (0x80002200) is
++    // R,G,B,A: an RGBA8 target shown as A8R8G8B8 (NHL 19), or a BGRA8 target shown as A8B8G8R8,
++    // needs red and blue swapped, as the 10-bit ARGB formats do.
++    const bool rgba8 = f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatRGBA8Unorm_sRGB;
++    const bool bgra8 = f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB;
++    const bool swap_rb = (f == MTLPixelFormatRGB10A2Unorm && (pixel_format & 0xFF000000u) == 0x88000000u) ||
++                         (rgba8 && pixel_format == 0x80000000u) || (bgra8 && pixel_format == 0x80002200u);
+     if (swap_rb) {
+         const MTLTextureSwizzleChannels sw = MTLTextureSwizzleChannelsMake(
+             MTLTextureSwizzleBlue, MTLTextureSwizzleGreen, MTLTextureSwizzleRed, MTLTextureSwizzleAlpha);
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c b/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c
+index 811db3d..ea01e6f 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnmdriver.c
+@@ -10,6 +10,7 @@
+ #include "ps4_gnm_metal.h"
+ #include "ps4_equeue.h"
+ #include <stdio.h>
++#include <stdatomic.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <pthread.h>
+@@ -719,6 +720,19 @@ static int gnm_process_ring_span(GuestContext *ctx, GnmComputeQueue *q, uint32_t
+     uint64_t addr = q->ring_base_addr + (uint64_t)from_dw * 4u;
+     if (addr == 0 || addr >= ctx->mem_size || (uint64_t)size_dw * 4u > ctx->mem_size - addr) return 0;
+     const uint32_t *words = (const uint32_t *)(ctx->mem_base + addr);
++    {
++        static int s_dumps = 0;
++        const char *e = getenv("PS4_GFX_WAIT_TRACE");
++        if (e && *e && *e != '0' && s_dumps < 2 && size_dw >= 300 && size_dw <= 310) {
++            s_dumps++;
++            fprintf(stderr, "[cq-dump] from=%u size=%u\n", from_dw, size_dw);
++            for (uint32_t i = 0; i < size_dw; i += 8) {
++                fprintf(stderr, "[cq-dump] %4u:", i);
++                for (uint32_t j = i; j < i + 8 && j < size_dw; j++) fprintf(stderr, " %08x", words[j]);
++                fprintf(stderr, "\n");
++            }
++        }
++    }
+     return ps4_gnm_metal_process_compute_packets(ctx, words, size_dw, q->pipe_id, (uint32_t)(q - g_compute_queues), q->read_ptr, q->ring_size_dw, from_dw);
+ }
+ 
+@@ -735,6 +749,24 @@ void ps4_gnm_dingdong(GuestContext *ctx, uint32_t gnm_vqid, uint32_t next_offs_d
+ 
+     pthread_mutex_lock(&g_gnm_compute_mutex);
+     GnmComputeQueue *q = &g_compute_queues[gnm_vqid - 1];
++    {
++        static int s_trace = -1, s_n = 0;
++        if (s_trace < 0) { const char *e = getenv("PS4_GFX_WAIT_TRACE"); s_trace = (e && *e && *e != '0'); }
++        if (s_trace && s_n == 6 && q->in_use && q->ring_base_addr) {
++            const uint32_t *rw = (const uint32_t *)(ctx->mem_base + q->ring_base_addr);
++            fprintf(stderr, "[cq-redump] ring words 0..300 at dingdong #6\n");
++            for (uint32_t i = 0; i < 300; i += 8) {
++                fprintf(stderr, "[cq-redump] %4u:", i);
++                for (uint32_t j = i; j < i + 8; j++) fprintf(stderr, " %08x", rw[j]);
++                fprintf(stderr, "\n");
++            }
++        }
++        if (s_trace && s_n < 400) {
++            s_n++;
++            fprintf(stderr, "[cq-ding] vqid=%u in_use=%d ring=%u offs %u -> %u\n", gnm_vqid, (int)q->in_use,
++                    q->ring_size_dw, q->next_offs_dw, next_offs_dw);
++        }
++    }
+     if (!q->in_use || q->ring_size_dw == 0) {
+         pthread_mutex_unlock(&g_gnm_compute_mutex);
+         return;
+@@ -960,6 +992,20 @@ void ps4_gnm_signal_interrupt(uint32_t irq_id) {
+         }
+     }
+     pthread_mutex_unlock(&g_gnm_eq_mutex);
++    {
++        // PS4_EQ_TRACE=1: interrupts nobody is registered for (lost), and a running count
++        static int tr = -1;
++        if (tr < 0) { const char *e = getenv("PS4_EQ_TRACE"); tr = (e && e[0] && e[0] != '0') ? 1 : 0; }
++        if (tr) {
++            static _Atomic unsigned long long total;
++            static _Atomic int lost_logged;
++            const unsigned long long t = atomic_fetch_add(&total, 1) + 1;
++            if (n == 0 && atomic_fetch_add(&lost_logged, 1) < 16)
++                fprintf(stderr, "[eq-trace] GPU interrupt 0x%x raised with no equeue registered (lost)\n", irq_id);
++            if ((t & (t - 1)) == 0 && t >= 1024)
++                fprintf(stderr, "[eq-trace] GPU interrupts raised: %llu (last 0x%x, %d queue(s))\n", t, irq_id, n);
++        }
++    }
+ 
+     for (int i = 0; i < n; i++) {
+         // Event data is the event type (sceGnmGetEqEventType), as shadPS4's interrupt handler.
+diff --git a/pkg/runtime/modules/libScePad/ps4_pad.m b/pkg/runtime/modules/libScePad/ps4_pad.m
+index 12ccf1f..7994631 100644
+--- a/pkg/runtime/modules/libScePad/ps4_pad.m
++++ b/pkg/runtime/modules/libScePad/ps4_pad.m
+@@ -12,6 +12,17 @@
+ #include <time.h>
+ 
+ #include "ps4_pad.h"
++
++// PS4_INPUT_TRACE=1: log pad calls (NHL 24 input investigation).
++static int pad_input_trace(void) {
++  static int v = -1;
++  if (v < 0) {
++    const char *e = getenv("PS4_INPUT_TRACE");
++    v = (e && e[0] && e[0] != '0') ? 1 : 0;
++  }
++  return v;
++}
++#define PTRACE(...) do { if (pad_input_trace()) fprintf(stderr, "[input-trace] " __VA_ARGS__); } while (0)
+ #include "ps4_pad_motion.h"
+ 
+ #define MAX_PAD_HANDLES 4
+@@ -841,14 +852,16 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
+       if (gp.dpad.right.isPressed)
+         buttons |= ORBIS_PAD_BUTTON_RIGHT;
+ 
++      // NHL24/24mac: ps4_host_setting_swap_face swaps A/B and X/Y (Nintendo-style layouts)
++      const bool swap_face = ps4_host_setting_swap_face() != 0;
+       if (gp.buttonA.isPressed)
+-        buttons |= ORBIS_PAD_BUTTON_CROSS;
++        buttons |= swap_face ? ORBIS_PAD_BUTTON_CIRCLE : ORBIS_PAD_BUTTON_CROSS;
+       if (gp.buttonB.isPressed)
+-        buttons |= ORBIS_PAD_BUTTON_CIRCLE;
++        buttons |= swap_face ? ORBIS_PAD_BUTTON_CROSS : ORBIS_PAD_BUTTON_CIRCLE;
+       if (gp.buttonX.isPressed)
+-        buttons |= ORBIS_PAD_BUTTON_SQUARE;
++        buttons |= swap_face ? ORBIS_PAD_BUTTON_TRIANGLE : ORBIS_PAD_BUTTON_SQUARE;
+       if (gp.buttonY.isPressed)
+-        buttons |= ORBIS_PAD_BUTTON_TRIANGLE;
++        buttons |= swap_face ? ORBIS_PAD_BUTTON_SQUARE : ORBIS_PAD_BUTTON_TRIANGLE;
+ 
+       if (gp.leftShoulder.isPressed)
+         buttons |= ORBIS_PAD_BUTTON_L1;
+@@ -1005,6 +1018,7 @@ void shim_scePadOpen(GuestContext *ctx) {
+   void *param = paramGuest ? (void *)(ctx->mem_base + paramGuest) : NULL;
+ 
+   int32_t ret = scePadOpen(userId, type, index, param);
++  PTRACE("scePadOpen(user %d, type %d, index %d) -> %d\n", userId, type, index, ret);
+   ctx->rax = (uint64_t)(int64_t)ret;
+   SHIM_RETURN();
+ }
+@@ -1023,6 +1037,18 @@ void shim_scePadReadState(GuestContext *ctx) {
+       dataGuest ? (OrbisPadData *)(ctx->mem_base + dataGuest) : NULL;
+ 
+   int32_t ret = scePadReadState(handle, data);
++  if (pad_input_trace()) {
++    static uint64_t calls;
++    static uint32_t last_buttons = 0xffffffffu;
++    calls++;
++    if (ret != 0 || !data) {
++      if (calls < 20) PTRACE("scePadReadState(h %d) -> %d\n", handle, ret);
++    } else if (calls == 1 || data->buttons != last_buttons) {
++      PTRACE("scePadReadState(h %d) #%llu buttons 0x%08x connected %u\n", handle,
++             (unsigned long long)calls, data->buttons, data->connected);
++      last_buttons = data->buttons;
++    }
++  }
+   ctx->rax = (uint64_t)(int64_t)ret;
+   SHIM_RETURN();
+ }
+@@ -1035,6 +1061,18 @@ void shim_scePadRead(GuestContext *ctx) {
+       dataGuest ? (OrbisPadData *)(ctx->mem_base + dataGuest) : NULL;
+ 
+   int32_t ret = scePadRead(handle, data, count);
++  if (pad_input_trace()) {
++    static uint64_t calls;
++    static uint32_t last_buttons = 0xffffffffu;
++    calls++;
++    if (ret < 0 || !data) {
++      if (calls < 20) PTRACE("scePadRead(h %d, n %d) -> %d\n", handle, count, ret);
++    } else if (calls == 1 || data->buttons != last_buttons) {
++      PTRACE("scePadRead(h %d) #%llu -> %d buttons 0x%08x connected %u\n", handle,
++             (unsigned long long)calls, ret, data->buttons, data->connected);
++      last_buttons = data->buttons;
++    }
++  }
+   ctx->rax = (uint64_t)(int64_t)ret;
+   SHIM_RETURN();
+ }
+@@ -1056,7 +1094,9 @@ void shim_scePadGetHandle(GuestContext *ctx) {
+   int32_t userID = (int32_t)ctx->rdi;
+   int32_t type = (int32_t)ctx->rsi;
+   int32_t index = (int32_t)ctx->rdx;
+-  ctx->rax = (uint64_t)(int64_t)scePadGetHandle(userID, type, index);
++  const int32_t gh = scePadGetHandle(userID, type, index);
++  PTRACE("scePadGetHandle(user %d, type %d, index %d) -> %d\n", userID, type, index, gh);
++  ctx->rax = (uint64_t)(int64_t)gh;
+   SHIM_RETURN();
+ }
+ 
+@@ -1349,7 +1389,9 @@ void shim_scePadOpenExt(GuestContext *ctx) {
+     int32_t type = (int32_t)ctx->rsi;
+     int32_t index = (int32_t)ctx->rdx;
+     const void *param = ctx->rcx ? (const void *)(ctx->mem_base + ctx->rcx) : NULL;
+-    ctx->rax = (uint64_t)(int64_t)scePadOpenExt(userId, type, index, param);
++    const int32_t r = scePadOpenExt(userId, type, index, param);
++    PTRACE("scePadOpenExt(user %d, type %d, index %d) -> %d\n", userId, type, index, r);
++    ctx->rax = (uint64_t)(int64_t)r;
+     SHIM_RETURN();
+ }
+ void shim_scePadOutputReport(GuestContext *ctx) {
+diff --git a/pkg/runtime/modules/libSceSaveData/ps4_savedata.c b/pkg/runtime/modules/libSceSaveData/ps4_savedata.c
+index eccbc57..1154225 100644
+--- a/pkg/runtime/modules/libSceSaveData/ps4_savedata.c
++++ b/pkg/runtime/modules/libSceSaveData/ps4_savedata.c
+@@ -372,6 +372,42 @@ static bool sd_load_param(const char *dir_path, SdParam *out) {
+     return got == sizeof(*out);
+ }
+ 
++// The size a save was created with (SAVEDATA_BLOCKS in its sce_sys/param.sfo, a 64-bit value written by
++// sd_write_sfo), or 0 if unknown. A real PS4 reports this size for an existing save. Reporting the
++// 1 GiB maximum instead made NHL 24 believe its 18 MiB profile save used 1 GiB, so it refused to
++// create a Franchise save ("not enough system storage").
++static uint64_t sd_load_blocks(const char *dir_path) {
++    char sfo_path[1200];
++    snprintf(sfo_path, sizeof(sfo_path), "%s/%s", dir_path, SD_PARAM_SFO);
++    FILE *f = fopen(sfo_path, "rb");
++    if (!f) return 0;
++    uint8_t buf[8192];
++    size_t n = fread(buf, 1, sizeof(buf), f);
++    fclose(f);
++    if (n < 20 || memcmp(buf, "\0PSF", 4) != 0) return 0;
++    uint32_t kt, dt, cnt;
++    memcpy(&kt, buf + 8, 4);
++    memcpy(&dt, buf + 12, 4);
++    memcpy(&cnt, buf + 16, 4);
++    for (uint32_t i = 0; i < cnt && i < 256; i++) {
++        size_t e = 20 + 16 * (size_t)i;
++        if (e + 16 > n) break;
++        uint16_t ko;
++        uint32_t len, off;
++        memcpy(&ko, buf + e, 2);
++        memcpy(&len, buf + e + 4, 4);
++        memcpy(&off, buf + e + 12, 4);
++        size_t k = (size_t)kt + ko;
++        if (k >= n || strncmp((const char *)buf + k, "SAVEDATA_BLOCKS", n - k) != 0) continue;
++        size_t v = (size_t)dt + off;
++        if (len < 8 || v + 8 > n) return 0;
++        uint64_t blocks;
++        memcpy(&blocks, buf + v, 8);
++        return (blocks >= SD_BLOCKS_MIN && blocks <= SD_BLOCKS_MAX) ? blocks : 0;
++    }
++    return 0;
++}
++
+ static int sd_store_param(const char *dir_path, const SdParam *param, const char *dir_name, uint64_t blocks) {
+     char sys_path[1200];
+     snprintf(sys_path, sizeof(sys_path), "%s/sce_sys", dir_path);
+@@ -597,7 +633,9 @@ static int32_t sd_mount_internal(GuestContext *ctx, int32_t userId, const char *
+     memset(slot, 0, sizeof(*slot));
+     slot->active = true;
+     slot->user_id = userId;
+-    slot->blocks = (blocks >= SD_BLOCKS_MIN && blocks <= SD_BLOCKS_MAX) ? blocks : SD_DEFAULT_BLOCKS;
++    uint64_t stored_blocks = exists ? sd_load_blocks(host_path) : 0;
++    slot->blocks = stored_blocks ? stored_blocks
++                 : (blocks >= SD_BLOCKS_MIN && blocks <= SD_BLOCKS_MAX) ? blocks : SD_DEFAULT_BLOCKS;
+     slot->read_only = is_ro;
+     snprintf(slot->dir_name, sizeof(slot->dir_name), "%s", dir_name);
+     snprintf(slot->mount_point, sizeof(slot->mount_point), "/savedata%d", slot_idx);
+@@ -923,6 +961,7 @@ typedef struct SdSearchEntry {
+     char name[SD_DIRNAME_SIZE];
+     SdParam param;
+     uint64_t used_blocks;
++    uint64_t blocks;      // the size the save was created with
+ } SdSearchEntry;
+ 
+ static uint32_t g_sd_sort_key;
+@@ -1004,6 +1043,8 @@ int32_t sceSaveDataDirNameSearch(GuestContext *ctx, const SdDirNameSearchCond *c
+                 e->param.mtime = (int64_t)st.st_mtime;
+             }
+             e->used_blocks = sd_dir_used_blocks(path);
++            e->blocks = sd_load_blocks(path);
++            if (!e->blocks) e->blocks = SD_DEFAULT_BLOCKS;
+         }
+         closedir(d);
+     }
+@@ -1029,18 +1070,22 @@ int32_t sceSaveDataDirNameSearch(GuestContext *ctx, const SdDirNameSearchCond *c
+             if (params) params[i] = entries[i].param;
+             if (infos) {
+                 memset(&infos[i], 0, sizeof(infos[i]));
+-                infos[i].blocks = SD_DEFAULT_BLOCKS;
+-                infos[i].freeBlocks = entries[i].used_blocks < SD_DEFAULT_BLOCKS
+-                                          ? SD_DEFAULT_BLOCKS - entries[i].used_blocks : 0;
++                infos[i].blocks = entries[i].blocks;
++                infos[i].freeBlocks = entries[i].used_blocks < entries[i].blocks
++                                          ? entries[i].blocks - entries[i].used_blocks : 0;
+             }
+         }
+     }
+     result->setNum = set;
+     pthread_mutex_unlock(&g_savedata_mutex);
+-    free(entries);
+ 
+     fprintf(stderr, "[ps4-savedata] DirNameSearch: user=%d pattern='%s' -> %zu hit(s)\n",
+             cond->userId, pattern, count);
++    for (size_t i = 0; i < count; i++) {
++        fprintf(stderr, "[ps4-savedata]   '%s': %llu blocks, %llu used\n", entries[i].name,
++                (unsigned long long)entries[i].blocks, (unsigned long long)entries[i].used_blocks);
++    }
++    free(entries);
+     return 0;
+ }
+ 
+diff --git a/pkg/runtime/modules/libSceSystemService/ps4_settings.m b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
+index d4e05db..6cc5873 100644
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings.m
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
+@@ -4,13 +4,14 @@
+ //   - PS4 Pro (Neo) mode reported to the game (sceKernelIsNeoMode; on by default),
+ //   - MetalFX upscaling of the presented frame,
+ //   - the FPS counter,
+-//   - controller vibration (scePadSetVibration; off by default).
++//   - controller vibration (scePadSetVibration; off by default),
++//   - NHL24/24mac: swapped A/B and X/Y face buttons (Nintendo-style layouts; off by default).
+ // Values come from ~/Library/Application Support/PS4Recomp/settings/<title id>.cfg; a Cocoa dialog
+ // asks for them on the first launch and whenever Option is held at startup, and Cmd+, opens it as
+ // a sheet of the game window (ps4_host_settings_show). The game reads the language and Pro mode
+ // many times and keeps what it derives from them, so those two change with a restart; the others
+ // change at once. Environment variables override the stored values: PS4_LANG, PS4_PRO=0|1 (or
+-// PS4_NEO_MODE), PS4_UPSCALE=off|metalfx, MTL_HUD_ENABLED=0|1, PS4_VIBRATION=0|1; PS4_NO_DIALOGS=1 never
++// PS4_NEO_MODE), PS4_UPSCALE=off|metalfx, MTL_HUD_ENABLED=0|1, PS4_VIBRATION=0|1, PS4_SWAP_FACE=0|1; PS4_NO_DIALOGS=1 never
+ // shows the dialog.
+ //
+ // The dialog is in the macOS user language; it offers the languages the game's data has.
+@@ -87,11 +88,11 @@ int ps4_host_ui_language(void) {
+ 
+ // The stored choice, and the values in use: environment variables override the choice, and a
+ // changed language or Pro mode is in use after a restart.
+-static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0};
++static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0, .swap_face = 0};
+ static int g_lang, g_pro;
+-static atomic_bool g_upscale, g_hud, g_vibration;
++static atomic_bool g_upscale, g_hud, g_vibration, g_swap_face;
+ static bool g_settings_ready;
+-static struct { bool lang, pro, upscale, hud, vibration; } g_locked; // set by the environment
++static struct { bool lang, pro, upscale, hud, vibration, swap_face; } g_locked; // set by the environment
+ 
+ static bool env_set(const char *name) {
+     const char *e = getenv(name);
+@@ -135,7 +136,7 @@ static bool save_settings(const Ps4SettingsFile *s) {
+ @interface PS4SettingsForm : NSObject
+ @property(nonatomic) NSAlert *alert;
+ @property(nonatomic) NSPopUpButton *lang; // the items' tags are Orbis codes
+-@property(nonatomic) NSButton *pro, *upscale, *hud, *vibration, *remember;
++@property(nonatomic) NSButton *pro, *upscale, *hud, *vibration, *swap_face, *remember;
+ @end
+ 
+ @implementation PS4SettingsForm
+@@ -172,9 +173,10 @@ @implementation PS4SettingsForm
+     f.upscale = checkbox(ST_UPSCALE, s->upscale, g_locked.upscale);
+     f.hud = checkbox(ST_HUD, s->hud, g_locked.hud);
+     f.vibration = checkbox(ST_VIBRATION, s->vibration, g_locked.vibration);
++    f.swap_face = checkbox(ST_SWAP_FACE, s->swap_face, g_locked.swap_face);
+     f.remember = checkbox(ST_REMEMBER, true, false);
+     NSStackView *stack = [NSStackView stackViewWithViews:@[
+-        [NSTextField labelWithString:text(ST_LANGUAGE)], f.lang, f.pro, f.upscale, f.hud, f.vibration, f.remember
++        [NSTextField labelWithString:text(ST_LANGUAGE)], f.lang, f.pro, f.upscale, f.hud, f.vibration, f.swap_face, f.remember
+     ]];
+     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+     stack.alignment = NSLayoutAttributeLeading;
+@@ -203,6 +205,7 @@ static void read_form(PS4SettingsForm *f, Ps4SettingsFile *s) {
+     if (!g_locked.upscale) s->upscale = f.upscale.state == NSControlStateValueOn;
+     if (!g_locked.hud) s->hud = f.hud.state == NSControlStateValueOn;
+     if (!g_locked.vibration) s->vibration = f.vibration.state == NSControlStateValueOn;
++    if (!g_locked.swap_face) s->swap_face = f.swap_face.state == NSControlStateValueOn;
+ }
+ 
+ // What the form shows: the stored choice, and the value in use for an option the environment sets.
+@@ -213,6 +216,7 @@ static Ps4SettingsFile shown_settings(const Ps4SettingsFile *stored) {
+     if (g_locked.upscale) s.upscale = atomic_load(&g_upscale);
+     if (g_locked.hud) s.hud = atomic_load(&g_hud);
+     if (g_locked.vibration) s.vibration = atomic_load(&g_vibration);
++    if (g_locked.swap_face) s.swap_face = atomic_load(&g_swap_face);
+     return s;
+ }
+ 
+@@ -246,12 +250,14 @@ void ps4_host_settings_init(void) {
+     g_locked.upscale = env_set("PS4_UPSCALE");
+     g_locked.hud = env_set("MTL_HUD_ENABLED");
+     g_locked.vibration = env_set("PS4_VIBRATION");
++    g_locked.swap_face = env_set("PS4_SWAP_FACE");
+     g_lang = env_lang;
+     g_pro = env_set("PS4_NEO_MODE") ? getenv("PS4_NEO_MODE")[0] == '1'
+                                     : g_locked.pro && strcmp(getenv("PS4_PRO"), "0") != 0;
+     atomic_store(&g_upscale, g_locked.upscale && strcasecmp(getenv("PS4_UPSCALE"), "metalfx") == 0);
+     atomic_store(&g_hud, g_locked.hud && strcmp(getenv("MTL_HUD_ENABLED"), "0") != 0);
+     atomic_store(&g_vibration, g_locked.vibration && strcmp(getenv("PS4_VIBRATION"), "0") != 0);
++    atomic_store(&g_swap_face, g_locked.swap_face && strcmp(getenv("PS4_SWAP_FACE"), "0") != 0);
+ 
+     const bool option_held = ([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0;
+     if ((!stored || option_held) && ps4_host_settings_available() && !getenv("PS4_LANG")) {
+@@ -269,10 +275,11 @@ void ps4_host_settings_init(void) {
+     if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale != 0);
+     if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+     if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
++    if (!g_locked.swap_face) atomic_store(&g_swap_face, s.swap_face != 0);
+     g_settings_ready = true;
+-    fprintf(stderr, "[ps4-settings] language %d, PS4 Pro mode %s, MetalFX upscaling %s, FPS HUD %s, vibration %s\n",
++    fprintf(stderr, "[ps4-settings] language %d, PS4 Pro mode %s, MetalFX upscaling %s, FPS HUD %s, vibration %s, swap A/B X/Y %s\n",
+             g_lang, g_pro ? "on" : "off", atomic_load(&g_upscale) ? "on" : "off", atomic_load(&g_hud) ? "on" : "off",
+-            atomic_load(&g_vibration) ? "on" : "off");
++            atomic_load(&g_vibration) ? "on" : "off", atomic_load(&g_swap_face) ? "on" : "off");
+ }
+ 
+ bool ps4_host_settings_available(void) { return getenv("PS4_NO_DIALOGS") == NULL; }
+@@ -321,6 +328,7 @@ void ps4_host_settings_show(void *ns_window, void (*closed)(void)) {
+         if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale != 0);
+         if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+         if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
++        if (!g_locked.swap_face) atomic_store(&g_swap_face, s.swap_face != 0);
+         if (f.remember.state != NSControlStateValueOn) {
+             // Only for this run: the language and Pro mode cannot change in it.
+             s.lang = g_stored.lang;
+@@ -369,3 +377,8 @@ int ps4_host_setting_vibration(void) {
+     ps4_host_settings_init();
+     return atomic_load(&g_vibration);
+ }
++
++int ps4_host_setting_swap_face(void) {
++    ps4_host_settings_init();
++    return atomic_load(&g_swap_face);
++}
+diff --git a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
+index a46b670..ac7d596 100644
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
+@@ -11,7 +11,8 @@ static const char *const kEn[ST_COUNT] = {
+     "Restart required",
+     "The language or PS4 Pro mode changes after a restart. Unsaved progress will be lost.",
+     "Restart Now", "Later", "The settings could not be saved.", "The game could not be restarted.",
+-    "Settings…", "Quit %@", "Close Window"};
++    "Settings…", "Quit %@", "Close Window",
++    "Swap A/B and X/Y buttons (Xbox-style controllers)"};
+ 
+ static const char *const kJa[ST_COUNT] = {
+     "設定",
+@@ -34,7 +35,8 @@ static const char *const kFr[ST_COUNT] = {
+     "Redémarrage requis",
+     "La langue ou le mode PS4 Pro changera après un redémarrage. La progression non sauvegardée sera perdue.",
+     "Redémarrer", "Plus tard", "Impossible d’enregistrer les réglages.", "Impossible de redémarrer le jeu.",
+-    "Réglages…", "Quitter %@", "Fermer la fenêtre"};
++    "Réglages…", "Quitter %@", "Fermer la fenêtre",
++    "Inverser les boutons A/B et X/Y (manettes de type Xbox)"};
+ 
+ static const char *const kEs[ST_COUNT] = {
+     "Ajustes",
+@@ -323,5 +325,6 @@ static const char *const *const kTexts[PS4_LANG_COUNT] = {
+ };
+ 
+ const char *ps4_settings_text(int lang, Ps4SettingsText id) {
+-    return (lang >= 0 && lang < PS4_LANG_COUNT ? kTexts[lang] : kEn)[id];
++    const char *t = (lang >= 0 && lang < PS4_LANG_COUNT ? kTexts[lang] : kEn)[id];
++    return t ? t : kEn[id]; // texts added later (ST_SWAP_FACE) exist in fewer languages
+ }
+diff --git a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h
+index 7f7d711..cf6a1cf 100644
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h
+@@ -23,6 +23,7 @@ typedef enum {
+     ST_MENU_SETTINGS,
+     ST_MENU_QUIT, // %@ is the application name
+     ST_MENU_CLOSE,
++    ST_SWAP_FACE, // NHL24/24mac; languages without it show the English text
+     ST_COUNT
+ } Ps4SettingsText;
+ 
+diff --git a/pkg/runtime/modules/libSceUserService/ps4_user_service.c b/pkg/runtime/modules/libSceUserService/ps4_user_service.c
+index f7ad608..047e41d 100644
+--- a/pkg/runtime/modules/libSceUserService/ps4_user_service.c
++++ b/pkg/runtime/modules/libSceUserService/ps4_user_service.c
+@@ -35,6 +35,17 @@ static size_t g_events_head, g_events_len, g_events_cap;
+ static EventCallback *g_callbacks;
+ static size_t g_callbacks_len, g_callbacks_cap;
+ 
++// PS4_INPUT_TRACE=1: log user-service calls (NHL 24 input investigation).
++static int input_trace(void) {
++    static int v = -1;
++    if (v < 0) {
++        const char *e = getenv("PS4_INPUT_TRACE");
++        v = (e && e[0] && e[0] != '0') ? 1 : 0;
++    }
++    return v;
++}
++#define UTRACE(...) do { if (input_trace()) fprintf(stderr, "[input-trace] " __VA_ARGS__); } while (0)
++
+ static void *guest_ptr(const GuestContext *ctx, uint64_t addr) {
+     return addr ? (void *)(ctx->mem_base + addr) : NULL;
+ }
+@@ -247,24 +258,53 @@ void shim_sceUserServiceInitialize(GuestContext *ctx) {
+     SHIM_RETURN();
+ }
+ 
++void shim_sceUserServiceInitialize2(GuestContext *ctx) {
++    // Same effect as Initialize: queue the boot login of the initial user.
++    const int32_t r = sceUserServiceInitialize(NULL);
++    UTRACE("sceUserServiceInitialize2(threadPrio=%d, affinity=0x%llx) -> %d\n", (int32_t)ctx->rdi,
++           (unsigned long long)ctx->rsi, r);
++    ctx->rax = (uint64_t)(int64_t)r;
++    SHIM_RETURN();
++}
++
+ void shim_sceUserServiceGetInitialUser(GuestContext *ctx) {
+-    ctx->rax = (uint64_t)(int64_t)sceUserServiceGetInitialUser(guest_ptr(ctx, ctx->rdi));
++    int32_t *out = guest_ptr(ctx, ctx->rdi);
++    const int32_t r = sceUserServiceGetInitialUser(out);
++    UTRACE("sceUserServiceGetInitialUser -> %d user %d\n", r, out ? *out : -1);
++    ctx->rax = (uint64_t)(int64_t)r;
+     SHIM_RETURN();
+ }
+ 
+ void shim_sceUserServiceGetLoginUserIdList(GuestContext *ctx) {
+-    ctx->rax = (uint64_t)(int64_t)sceUserServiceGetLoginUserIdList(guest_ptr(ctx, ctx->rdi));
++    OrbisUserServiceLoginUserIdList *list = guest_ptr(ctx, ctx->rdi);
++    const int32_t r = sceUserServiceGetLoginUserIdList(list);
++    if (list) {
++        UTRACE("sceUserServiceGetLoginUserIdList -> %d [%d %d %d %d]\n", r, list->userId[0],
++               list->userId[1], list->userId[2], list->userId[3]);
++    }
++    ctx->rax = (uint64_t)(int64_t)r;
+     SHIM_RETURN();
+ }
+ 
+ void shim_sceUserServiceGetUserName(GuestContext *ctx) {
++    UTRACE("sceUserServiceGetUserName(user %d)\n", (int32_t)ctx->rdi);
+     ctx->rax = (uint64_t)(int64_t)sceUserServiceGetUserName((int32_t)ctx->rdi, guest_ptr(ctx, ctx->rsi),
+                                                             (size_t)ctx->rdx);
+     SHIM_RETURN();
+ }
+ 
+ void shim_sceUserServiceGetEvent(GuestContext *ctx) {
+-    ctx->rax = (uint64_t)(int64_t)sceUserServiceGetEvent(guest_ptr(ctx, ctx->rdi));
++    OrbisUserServiceEvent *ev = guest_ptr(ctx, ctx->rdi);
++    const int32_t r = sceUserServiceGetEvent(ev);
++    if (r == 0 && ev) {
++        UTRACE("sceUserServiceGetEvent -> type %d user %d\n", ev->eventType, ev->userId);
++    } else {
++        static int no_event_logged;
++        if (!no_event_logged++) {
++            UTRACE("sceUserServiceGetEvent -> 0x%x (first empty poll)\n", (uint32_t)r);
++        }
++    }
++    ctx->rax = (uint64_t)(int64_t)r;
+     SHIM_RETURN();
+ }
+ 
+@@ -274,6 +314,7 @@ void shim_sceUserServiceGetUserColor(GuestContext *ctx) {
+ }
+ 
+ void shim_sceUserServiceRegisterEventCallback(GuestContext *ctx) {
++    UTRACE("sceUserServiceRegisterEventCallback(func=0x%llx)\n", (unsigned long long)ctx->rdi);
+     ctx->rax = (uint64_t)(int64_t)sceUserServiceRegisterEventCallback(ctx->rdi, ctx->rsi);
+     SHIM_RETURN();
+ }
+diff --git a/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c b/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c
+index 1c6e77a..d63a979 100644
+--- a/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c
++++ b/pkg/runtime/modules/libSceUserService/ps4_user_service_stubs.c
+@@ -215,7 +215,7 @@ PS4_HLE_STUB(sceUserServiceGetVolumeForController)
+ PS4_HLE_STUB(sceUserServiceGetVolumeForGenericUSB)
+ PS4_HLE_STUB(sceUserServiceGetVolumeForMorpheusSidetone)
+ PS4_HLE_STUB(sceUserServiceGetVolumeForSidetone)
+-PS4_HLE_STUB(sceUserServiceInitialize2)
++// sceUserServiceInitialize2: implemented in ps4_user_service.c (NHL 24 calls it instead of Initialize)
+ PS4_HLE_STUB(sceUserServiceIsGuestUser)
+ PS4_HLE_STUB(sceUserServiceIsKratosPrimaryUser)
+ PS4_HLE_STUB(sceUserServiceIsKratosUser)
 diff --git a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
 index b636021..5047a45 100644
 --- a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
@@ -4414,3 +4768,36 @@ index b636021..5047a45 100644
                  extern void ps4_pad_handle_key(unsigned short keyCode, int isDown);
                  ps4_pad_handle_key(event.keyCode, 1);
                  extern void ps4_keyboard_handle_key(unsigned short keyCode, int isDown, NSUInteger modifierFlags);
+diff --git a/pkg/runtime/modules/libkernel/ps4_kernel_sys.c b/pkg/runtime/modules/libkernel/ps4_kernel_sys.c
+index 8dd3ea9..b0afcfa 100644
+--- a/pkg/runtime/modules/libkernel/ps4_kernel_sys.c
++++ b/pkg/runtime/modules/libkernel/ps4_kernel_sys.c
+@@ -606,6 +606,16 @@ void shim_getargv(GuestContext *ctx) {
+     SHIM_RETURN();
+ }
+ 
++// int getargc(void): the argc that getargv's array holds, stored as an int32 just before it.
++void shim_getargc(GuestContext *ctx) {
++    if (ctx && ctx->args_addr && ctx->mem_base) {
++        ctx->rax = (uint64_t)(int64_t)*(int32_t *)(ctx->mem_base + ctx->args_addr);
++    } else {
++        ctx->rax = 0;
++    }
++    SHIM_RETURN();
++}
++
+ void shim___progname(GuestContext *ctx) {
+     if (ctx && ctx->args_addr && ctx->mem_base) {
+         uint64_t argv0 = *(uint64_t *)(ctx->mem_base + ctx->args_addr + 8ULL);
+diff --git a/pkg/runtime/modules/libkernel/ps4_kernel_sys.h b/pkg/runtime/modules/libkernel/ps4_kernel_sys.h
+index 952be80..eb0d098 100644
+--- a/pkg/runtime/modules/libkernel/ps4_kernel_sys.h
++++ b/pkg/runtime/modules/libkernel/ps4_kernel_sys.h
+@@ -102,6 +102,7 @@ void shim_sceKernelGetModuleInfoForUnwind(GuestContext *ctx);
+ void shim_sceKernelGetModuleInfoFromAddr(GuestContext *ctx);
+ void shim___progname(GuestContext *ctx);
+ void shim_getargv(GuestContext *ctx);
++void shim_getargc(GuestContext *ctx);
+ void shim_sceLibcHeapGetTraceInfo(GuestContext *ctx);
+ void shim_Need_sceLibcInternal(GuestContext *ctx);
+ void shim_sigreturn(GuestContext *ctx);

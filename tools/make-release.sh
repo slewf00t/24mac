@@ -29,7 +29,7 @@ URL="$URL$ZIP"
 echo "$VER" > "$KIT/VERSION"
 [ -n "$REPO" ] && echo "$REPO" > "$KIT/UPDATE_SOURCE"
 "$HERE/app-src/build-app.sh" "$KIT" >/dev/null   # puts the version into 24mac.app's Info.plist
-cp "$HERE/app-src/main.swift" "$HERE/app-src/build-app.sh" "$KIT/source/app/"
+cp "$HERE/app-src/main.swift" "$HERE/app-src/build-app.sh" "$HERE/app-src/CHANGELOG.txt" "$KIT/source/app/"
 
 rm -rf "${OUT:?}"; mkdir -p "$OUT/stage"
 # a clean copy: never anything made by setup or play (game build, logs, paths)
