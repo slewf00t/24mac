@@ -7,6 +7,8 @@ No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
 
+New in 26.12.10 r2: the ice is no longer dark before the opening faceoff with PS4 Pro mode off;
+a Resolution menu in the settings (Cmd+, while playing): 1080p, 1440p, 4K or the window size.
 New in 26.12.10 r1: players in Edit Player and other roster screens are textured (they
 were a flat lavender shape); 13 graphics shaders there load now. Releases are now named by date.
 New in 0.2.7: eight graphics shaders that failed to load (so the game skipped what they draw) load now.
@@ -82,13 +84,12 @@ KNOWN ISSUES
 ------------
 What we know is wrong, roughly in the order we plan to work on it. F12 reports of these help.
 1. When the name/score banner fades out it can leave a solid blue rectangle for a moment.
-2. The ice looks dark before the opening faceoff unless PS4 Pro mode is on (Cmd+, while playing).
-3. The glass behind the players reflects too white.
-4. The netting above the glass is too bright, with wavy bands.
-5. Striped ice in goal replays; replay close-ups look a bit off. Some motion blur/trailing.
-6. Some faces can look dark; the ice is slightly flat (its reflections are off because they made
+2. The glass behind the players reflects too white.
+3. The netting above the glass is too bright, with wavy bands.
+4. Striped ice in goal replays; replay close-ups look a bit off. Some motion blur/trailing.
+5. Some faces can look dark; the ice is slightly flat (its reflections are off because they made
    the ice glow white).
-7. Rare crashes or freezes can still happen: please send an F12 report zip.
+6. Rare crashes or freezes can still happen: please send an F12 report zip.
 
 
 UPDATING

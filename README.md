@@ -37,8 +37,7 @@ The **Changelog** button in 24mac lists what changed in each version.
 
 ## Known issues
 
-- Some faces look dark and the ice looks flat at times; the ice is dark before the opening faceoff unless PS4 Pro
-  mode is on (⌘, while playing).
+- Some faces look dark and the ice looks flat at times.
 - A blue rectangle can flash when the arena banner fades.
 - Glass looks white and the netting too bright in some camera angles.
 - Replay ice can show stripes.

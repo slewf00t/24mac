@@ -1,3 +1,16 @@
+24mac 26.12.10 r2 (2026-12-10)
+Fixed
+- With PS4 Pro mode off, the ice looked dark before the opening
+  faceoff. The game's shading step read graphics data after the
+  frame had already reused that memory; it now reads a copy taken
+  just before. The ice is white again.
+New
+- Resolution menu in the settings (Cmd+, while playing): 1920x1080
+  (native), 2560x1440, 3840x2160 (4K) or the window size. It
+  replaces the MetalFX checkbox.
+Includes engine changes: 24mac rebuilds the game after the update
+(about a minute).
+
 24mac 26.12.10 r1 (2026-12-10)
 Fixed
 - Players in Edit Player (and other roster and menu screens) showed

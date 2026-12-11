@@ -5664,3 +5664,415 @@ diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm b/pkg/runtime/
      snprintf(path, sizeof(path), "%s/%s_%llx.txt", dir, stage, (unsigned long long)addr);
      f = fopen(path, "w");
      if (!f) return;
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+@@ -1137,6 +1137,10 @@
+ void JoinMainAfterAsync();
+ // The compute ring the CP thread processes (SetCpComputeRing); -1: the graphics ring.
+ thread_local int g_cp_ring = -1;
++// NHL24 fix 42: async-read snapshots (see AsyncSnapWrite). Encoder thread: the dispatch being bound
++// came from a compute ring.
++thread_local bool g_bind_async = false;
++id<MTLTexture> AsyncSnapRead(const ImageDesc& img);
+ constexpr uint64_t kGfxConsumedPresents = 120;
+ // A compute ring whose results the graphics ring waited for lately runs on Main (JoinQueues).
+ bool RingGfxConsumed(int ring) { return ring >= 0 && ring < 64 && S.async.ring_main_until[ring] > S.present_idx; }
+@@ -6284,6 +6288,8 @@
+                     RLog("storage-tex", "storage image unsupported (fmt %u/%u %ux%u type %u)",
+                          img.raw_dfmt, img.raw_nfmt, img.width, img.height, (uint32_t)img.type);
+                 }
++            } else if (id<MTLTexture> as = b.stage == Stage::Compute && g_bind_async ? AsyncSnapRead(img) : nil) {
++                tex = as; // fix 42: the surface as it was before graphics overwrote it
+             } else if (id<MTLTexture> dt = StencilPlaneDepth(img)) {
+                 // the stencil plane of a depth target, read as an 8-bit integer image
+                 tex = [dt newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+@@ -16352,13 +16358,136 @@
+                 NoteGpuWrite(a, n);
+             }
+             it = S.cmask_drawn.erase(it);
++        }
++    }
++}
++
++// NHL24 fix 42: async-read snapshots (PS4_GNM_NO_ASYNC_SNAPSHOT=1 turns them off). On the console
++// an async compute job (NHL 24's SSAO and its temporal filter, Pro mode off) runs in the middle of
++// the frame, after the G-buffer and before graphics reuses that memory (the HDR scene is written
++// over the normals as a storage image). Here a graphics submission is encoded whole at submit, so
++// the job runs after the whole frame and reads what graphics wrote last: dark ice before faceoffs,
++// speckle trailing behind players. Surfaces a compute-ring dispatch samples are learned; when a
++// graphics dispatch is about to write one of them as a storage image, its contents are copied
++// first, and the compute ring reads that copy (one frame late; what it would have read).
++// Encoder thread only.
++namespace { // the anonymous namespace AsyncSnapRead is declared in
++namespace asnap {
++const bool g_on = !getenv("PS4_GNM_NO_ASYNC_SNAPSHOT");
++struct Entry {
++    uint64_t addr = 0;
++    uint32_t w = 0, h = 0;
++    ImageDesc read;          // how the compute ring reads it
++    id<MTLTexture> copy = nil;
++    uint64_t taken = 0;      // present index of the copy
++    uint64_t last_read = 0;  // present index of the compute ring's last read
++    bool valid = false, armed = false, used_logged = false;
++};
++std::vector<Entry> g_entries;
++Entry* Find(uint64_t addr) {
++    for (Entry& e : g_entries)
++        if (e.addr == addr) return &e;
++    return nullptr;
++}
++bool Eligible(const ImageDesc& img) {
++    return !img.pixel.compressed && img.mtl_texture_type == MTLTextureType2D && img.num_levels <= 1 &&
++           !img.base_level && img.num_samples <= 1 && img.width >= 256 && img.height >= 128 && img.num_layers <= 1;
++}
++} // namespace asnap
++
++id<MTLTexture> AsyncSnapRead(const ImageDesc& img) {
++    using namespace asnap;
++    if (!g_on || !Eligible(img)) return nil;
++    Entry* e = Find(img.address);
++    if (!e) {
++        // surfaces the compute ring stopped reading (another screen) make room
++        for (size_t k = 0; k < g_entries.size();)
++            if (g_entries[k].last_read + 60 < S.present_idx) {
++                if (g_entries[k].copy) OwnTextureDropped(g_entries[k].copy);
++                g_entries.erase(g_entries.begin() + k);
++            } else {
++                ++k;
++            }
++        if (g_entries.size() >= 16) return nil;
++        g_entries.push_back(Entry{img.address, img.width, img.height, img});
++        static int n = 0;
++        if (n++ < 200)
++            fprintf(stderr, "[gnm-asnap] compute ring reads %ux%u surface 0x%llx (fmt %u/%u): copied before graphics "
++                            "overwrites it (fix 42)\n",
++                    img.width, img.height, (unsigned long long)img.address, img.raw_dfmt, img.raw_nfmt);
++        e = &g_entries.back();
++    }
++    if (e->w != img.width || e->h != img.height) return nil;
++    e->read = img;
++    e->armed = true;
++    e->last_read = S.present_idx;
++    if (!e->valid || !e->copy || e->taken + 3 < S.present_idx) return nil;
++    if (!e->used_logged) {
++        e->used_logged = true;
++        fprintf(stderr, "[gnm-asnap] 0x%llx: the compute ring reads the copy (fix 42)\n", (unsigned long long)e->addr);
++    }
++    return e->copy;
++}
++
++// A graphics-queue dispatch about to run: copy the learned surfaces its storage images overwrite.
++void AsyncSnapWrite(const Shader* s, const std::vector<uint32_t>& flat) {
++    using namespace asnap;
++    if (!g_on || g_entries.empty() || !s || !S.be || !BackendHas(kGnmCapCopies, "async snapshot")) return;
++    bool open = false;
++    for (uint32_t i = 0; i < s->imgs.size(); ++i) {
++        if (!s->imgs[i].is_storage) continue;
++        ImageDesc img;
++        if (!StageImage(s, flat, i, &img) || !img.valid) continue;
++        Entry* e = Find(img.address);
++        if (!e || !e->armed) continue;
++        e->armed = false;
++        id<MTLTexture> src = SampledTexture(e->read);
++        if (!src || src.textureType != MTLTextureType2D || src.sampleCount > 1 || src.arrayLength > 1 ||
++            src.mipmapLevelCount != 1) {
++            e->valid = false;
++            continue;
++        }
++        if (!e->copy || e->copy.pixelFormat != src.pixelFormat || e->copy.width != src.width ||
++            e->copy.height != src.height) {
++            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
++                                                                                         width:src.width
++                                                                                        height:src.height
++                                                                                     mipmapped:NO];
++            td.usage = MTLTextureUsageShaderRead;
++            td.storageMode = MTLStorageModePrivate;
++            if (e->copy) OwnTextureDropped(e->copy);
++            e->copy = [S.dev newTextureWithDescriptor:td];
++            if (!e->copy) {
++                e->valid = false;
++                continue;
++            }
++            OwnTextureMade(e->copy);
+         }
++        if (!open) {
++            EndEncoders();
++            EnsureCmd();
++            S.be->BeginCopies();
++            open = true;
++        }
++        S.be->CopyTexture(src, e->copy);
++        e->valid = true;
++        e->taken = S.present_idx;
+     }
++    if (open) {
++        S.be->EndEncoder();
++        S.pending = true;
++        LogWork("async snapshot");
++    }
+ }
++} // namespace
+ 
+ void DispatchEncode(DispatchRec*& rp) {
+     const AliasJob alias_job;
+     DispatchRec& r = *rp;
++    struct AsyncBindScope { // fix 42
++        explicit AsyncBindScope(bool a) { g_bind_async = a; }
++        ~AsyncBindScope() { g_bind_async = false; }
++    } async_bind_scope(r.queue_kind == kQueueCompute);
+     const TableReadEncoded table_read(r.table_snap);
+     CommitAtJobStart();
+     if (S.hung) return;
+@@ -16729,6 +16858,7 @@
+ 
+         FlushPendingTess();
+         FlushDeferredHleCopies();
++        if (r.queue_kind != kQueueCompute) AsyncSnapWrite(cs, flat); // fix 42
+         ResolveTextureHazards(cs, flat);
+         PrepareDepthCompanions(cs, flat);
+         const MTLSize tg = MTLSizeMake(wx, wy, wz);
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings.m
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
+@@ -90,7 +90,8 @@
+ // changed language or Pro mode is in use after a restart.
+ static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0, .swap_face = 0};
+ static int g_lang, g_pro;
+-static atomic_bool g_upscale, g_hud, g_vibration, g_swap_face;
++static atomic_int g_upscale; // 0 native, 1 window size, 2 1440p, 3 4K (MetalFX)
++static atomic_bool g_hud, g_vibration, g_swap_face;
+ static bool g_settings_ready;
+ static struct { bool lang, pro, upscale, hud, vibration, swap_face; } g_locked; // set by the environment
+ 
+@@ -136,6 +137,7 @@
+ @interface PS4SettingsForm : NSObject
+ @property(nonatomic) NSAlert *alert;
+ @property(nonatomic) NSPopUpButton *lang; // the items' tags are Orbis codes
++@property(nonatomic) NSPopUpButton *res;  // the items' tags are upscale modes
+ @property(nonatomic) NSButton *pro, *upscale, *hud, *vibration, *swap_face, *remember;
+ @end
+ 
+@@ -170,13 +172,30 @@
+     f.lang.accessibilityLabel = text(ST_LANGUAGE);
+ 
+     f.pro = checkbox(ST_PRO, s->pro, g_locked.pro);
+-    f.upscale = checkbox(ST_UPSCALE, s->upscale, g_locked.upscale);
++    f.res = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    // items without an action are disabled by menu validation unless the button stops validating them
++    f.res.autoenablesItems = NO;
++    {
++        // tags are the stored upscale values (4 came later, so the list order differs)
++        // the game's output is 1920x1080, so native is 1080p (a stored 4, 1080p, shows as native)
++        NSString *items[4] = {text(ST_RES_NATIVE), @"2560×1440 (MetalFX)", @"3840×2160 4K (MetalFX)", text(ST_RES_WINDOW)};
++        const int tags[4] = {0, 2, 3, 1};
++        for (int i = 0; i < 4; i++) {
++            [f.res addItemWithTitle:items[i]];
++            f.res.lastItem.tag = tags[i];
++        }
++    }
++    [f.res selectItemWithTag:s->upscale >= 1 && s->upscale <= 3 ? s->upscale : 0];
++    for (NSMenuItem *it in f.res.itemArray) it.enabled = YES;
++    f.res.enabled = !g_locked.upscale;
++    f.res.accessibilityLabel = text(ST_RESOLUTION);
+     f.hud = checkbox(ST_HUD, s->hud, g_locked.hud);
+     f.vibration = checkbox(ST_VIBRATION, s->vibration, g_locked.vibration);
+     f.swap_face = checkbox(ST_SWAP_FACE, s->swap_face, g_locked.swap_face);
+     f.remember = checkbox(ST_REMEMBER, true, false);
+     NSStackView *stack = [NSStackView stackViewWithViews:@[
+-        [NSTextField labelWithString:text(ST_LANGUAGE)], f.lang, f.pro, f.upscale, f.hud, f.vibration, f.swap_face, f.remember
++        [NSTextField labelWithString:text(ST_LANGUAGE)], f.lang, [NSTextField labelWithString:text(ST_RESOLUTION)], f.res,
++        f.pro, f.hud, f.vibration, f.swap_face, f.remember
+     ]];
+     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+     stack.alignment = NSLayoutAttributeLeading;
+@@ -202,7 +221,7 @@
+ static void read_form(PS4SettingsForm *f, Ps4SettingsFile *s) {
+     if (!g_locked.lang) s->lang = (int)f.lang.selectedTag;
+     if (!g_locked.pro) s->pro = f.pro.state == NSControlStateValueOn;
+-    if (!g_locked.upscale) s->upscale = f.upscale.state == NSControlStateValueOn;
++    if (!g_locked.upscale) s->upscale = (int)f.res.selectedTag;
+     if (!g_locked.hud) s->hud = f.hud.state == NSControlStateValueOn;
+     if (!g_locked.vibration) s->vibration = f.vibration.state == NSControlStateValueOn;
+     if (!g_locked.swap_face) s->swap_face = f.swap_face.state == NSControlStateValueOn;
+@@ -254,7 +273,14 @@
+     g_lang = env_lang;
+     g_pro = env_set("PS4_NEO_MODE") ? getenv("PS4_NEO_MODE")[0] == '1'
+                                     : g_locked.pro && strcmp(getenv("PS4_PRO"), "0") != 0;
+-    atomic_store(&g_upscale, g_locked.upscale && strcasecmp(getenv("PS4_UPSCALE"), "metalfx") == 0);
++    {
++        const char *u = g_locked.upscale ? getenv("PS4_UPSCALE") : "";
++        atomic_store(&g_upscale, !strcasecmp(u, "metalfx") || !strcasecmp(u, "window") ? 1
++                                 : !strcasecmp(u, "1080p")                               ? 4
++                                 : !strcasecmp(u, "1440p")                               ? 2
++                                 : !strcasecmp(u, "4k") || !strcasecmp(u, "2160p")       ? 3
++                                                                                          : 0);
++    }
+     atomic_store(&g_hud, g_locked.hud && strcmp(getenv("MTL_HUD_ENABLED"), "0") != 0);
+     atomic_store(&g_vibration, g_locked.vibration && strcmp(getenv("PS4_VIBRATION"), "0") != 0);
+     atomic_store(&g_swap_face, g_locked.swap_face && strcmp(getenv("PS4_SWAP_FACE"), "0") != 0);
+@@ -272,13 +298,14 @@
+     g_stored = s;
+     if (!g_locked.lang) g_lang = s.lang;
+     if (!g_locked.pro) g_pro = s.pro;
+-    if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale != 0);
++    if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale >= 0 && s.upscale <= 4 ? s.upscale : 0);
+     if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+     if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
+     if (!g_locked.swap_face) atomic_store(&g_swap_face, s.swap_face != 0);
+     g_settings_ready = true;
++    static const char *const kRes[8] = {"off (native)", "to the window size", "to 1440p", "to 4K", "to 1080p", "", "", ""};
+     fprintf(stderr, "[ps4-settings] language %d, PS4 Pro mode %s, MetalFX upscaling %s, FPS HUD %s, vibration %s, swap A/B X/Y %s\n",
+-            g_lang, g_pro ? "on" : "off", atomic_load(&g_upscale) ? "on" : "off", atomic_load(&g_hud) ? "on" : "off",
++            g_lang, g_pro ? "on" : "off", kRes[atomic_load(&g_upscale) & 7], atomic_load(&g_hud) ? "on" : "off",
+             atomic_load(&g_vibration) ? "on" : "off", atomic_load(&g_swap_face) ? "on" : "off");
+ }
+ 
+@@ -325,7 +352,7 @@
+         }
+         Ps4SettingsFile s = g_stored;
+         read_form(f, &s);
+-        if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale != 0);
++        if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale >= 0 && s.upscale <= 4 ? s.upscale : 0);
+         if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+         if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
+         if (!g_locked.swap_face) atomic_store(&g_swap_face, s.swap_face != 0);
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h
+@@ -24,6 +24,9 @@
+     ST_MENU_QUIT, // %@ is the application name
+     ST_MENU_CLOSE,
+     ST_SWAP_FACE, // NHL24/24mac; languages without it show the English text
++    ST_RESOLUTION, // NHL24/24mac resolution pull-down (English only)
++    ST_RES_NATIVE,
++    ST_RES_WINDOW,
+     ST_COUNT
+ } Ps4SettingsText;
+ 
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
+@@ -12,7 +12,8 @@
+     "The language or PS4 Pro mode changes after a restart. Unsaved progress will be lost.",
+     "Restart Now", "Later", "The settings could not be saved.", "The game could not be restarted.",
+     "Settings…", "Quit %@", "Close Window",
+-    "Swap A/B and X/Y buttons (Xbox-style controllers)"};
++    "Swap A/B and X/Y buttons (Xbox-style controllers)",
++    "Resolution:", "1920×1080 (native)", "Window size (MetalFX)"};
+ 
+ static const char *const kJa[ST_COUNT] = {
+     "設定",
+--- a/pkg/runtime/core/ps4_settings_file.c
++++ b/pkg/runtime/core/ps4_settings_file.c
+@@ -14,7 +14,7 @@
+     switch (k) {
+     case 0: return s->lang;
+     case 1: return s->pro != 0;
+-    case 2: return s->upscale != 0;
++    case 2: return s->upscale >= 0 && s->upscale <= 4 ? s->upscale : 0;
+     case 3: return s->hud != 0;
+     case 4: return s->vibration != 0;
+     default: return s->swap_face != 0;
+@@ -43,7 +43,7 @@
+         if (sscanf(line, "%63[^=]=%d", key, &v) != 2) continue;
+         if (!strcmp(key, "lang")) s->lang = v;
+         else if (!strcmp(key, "pro")) s->pro = v != 0;
+-        else if (!strcmp(key, "upscale")) s->upscale = v != 0;
++        else if (!strcmp(key, "upscale")) s->upscale = v >= 0 && v <= 4 ? v : 0;
+         else if (!strcmp(key, "hud")) s->hud = v != 0;
+         else if (!strcmp(key, "vibration")) s->vibration = v != 0;
+         else if (!strcmp(key, "swap_face")) s->swap_face = v != 0;
+--- a/pkg/runtime/core/ps4_settings_file.h
++++ b/pkg/runtime/core/ps4_settings_file.h
+@@ -12,7 +12,7 @@
+ typedef struct {
+     int lang;    // Orbis language code
+     int pro;     // PS4 Pro mode, 0 or 1
+-    int upscale; // MetalFX upscaling, 0 or 1
++    int upscale; // MetalFX upscaling: 0 off, 1 window size, 2 1440p, 3 2160p (4K), 4 1080p
+     int hud;     // Metal performance HUD, 0 or 1
+     int vibration; // controller rumble, 0 or 1
+     int swap_face; // NHL24/24mac: swap A/B and X/Y of Xbox-style controllers, 0 or 1
+--- a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
++++ b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
+@@ -28,23 +28,27 @@
+ 
+ - (BOOL)windowShouldClose:(NSWindow *)sender {
+     (void)sender;
++    fprintf(stderr, "[quit] the window's close button\n");
+     ps4_host_quit(0);
+     return YES;
+ }
+ 
+ - (void)windowWillClose:(NSNotification *)notification {
+     (void)notification;
++    fprintf(stderr, "[quit] the window closed\n");
+     ps4_host_quit(0);
+ }
+ 
+ - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+     (void)sender;
++    fprintf(stderr, "[quit] the last window closed\n");
+     ps4_host_quit(0);
+     return YES;
+ }
+ 
+ - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+     (void)sender;
++    fprintf(stderr, "[quit] macOS asked the app to quit (menu Quit, logout, Dock)\n");
+     ps4_host_quit(0);
+     return NSTerminateNow;
+ }
+@@ -681,13 +685,18 @@
+ // Encodes the MetalFX pass; returns the upscaled texture (or nil to present `src` 1:1).
+ // *dw/*dh: drawable size to use.
+ static id<MTLTexture> upscale_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, NSUInteger *dw, NSUInteger *dh) {
+-    if (!ps4_host_setting_upscale()) return nil;
++    const int setting = ps4_host_setting_upscale(); // 1 window size, 2 1440p, 3 4K, 4 1080p
++    if (!setting) return nil;
+     upscale_init();
+     if (g_up.mode != 1) return nil;
+     g_up.frames++;
+     const NSUInteger iw = src.width, ih = src.height;
+     NSUInteger tw, th;
+-    if (g_up.factor > 0) {
++    if (setting >= 2) {
++        // a fixed output resolution from the settings pull-down (2 1440p, 3 4K, 4 1080p); the window shows it scaled
++        tw = setting == 4 ? 1920 : setting == 2 ? 2560 : 3840;
++        th = setting == 4 ? 1080 : setting == 2 ? 1440 : 2160;
++    } else if (g_up.factor > 0) {
+         tw = (NSUInteger)llround(iw * g_up.factor);
+         th = (NSUInteger)llround(ih * g_up.factor);
+     } else {
+@@ -1850,6 +1859,7 @@
+             if (event.type == NSEventTypeKeyDown) {
+                 // Cmd+Q quits; Escape is the pad's Options button (pause menu).
+                 if ((event.modifierFlags & NSEventModifierFlagCommand) && event.keyCode == 12) {
++                    fprintf(stderr, "[quit] Cmd+Q\n");
+                     ps4_host_quit(0);
+                 }
+                 if ((event.modifierFlags & NSEventModifierFlagCommand) &&
+@@ -1941,6 +1951,7 @@
+ 
+         // Failsafe: if window was closed or hidden and not minimized, exit cleanly
+         if (g_inited && g_window && ![g_window isVisible] && ![g_window isMiniaturized]) {
++            fprintf(stderr, "[quit] the window is no longer visible (closed or hidden, not minimized)\n");
+             ps4_host_quit(0);
+         }
+     }
+--- a/pkg/runtime/kernel/syscalls/ps4_syscalls.c
++++ b/pkg/runtime/kernel/syscalls/ps4_syscalls.c
+@@ -162,6 +162,8 @@
+ // run while game threads and Metal completion handlers still use global state.
+ void shim_exit(GuestContext *ctx) {
+   int status = (int)ctx->rdi;
++  fprintf(stderr, "[quit] the game called exit(%d), return address 0x%llx\n", status,
++          (unsigned long long)*(uint64_t *)(ctx->mem_base + ctx->rsp));
+   ps4_host_quit(status);
+ }
+ 
+@@ -1537,6 +1539,7 @@
+   switch (num) {
+   case 1: { // SYS_exit
+     int status = (int)ctx->rsi;
++    fprintf(stderr, "[quit] the game called the exit syscall (%d)\n", status);
+     ps4_host_quit(status); // as shim_exit
+     break;
+   }
