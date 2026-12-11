@@ -1,3 +1,17 @@
+24mac 26.12.11 r1 (2026-12-11)
+New
+- Play Now starts with your favorite team's next real NHL game this
+  season (home and away as scheduled). 24mac downloads the NHL's
+  public schedule when the game starts; offline it uses the last
+  one. If you pick other teams, the game keeps your choice.
+- The message box on the main menu (For You) shows what's new in
+  24mac, then today's and tomorrow's NHL games with start times in
+  your time zone. It flips through the games on its own.
+- Setting: "Real NHL schedule" (Cmd+, while playing), on by default.
+- Metal 4 is no longer marked experimental in the Renderer setting.
+Includes engine changes: 24mac rebuilds the game after the update
+(about a minute).
+
 24mac 26.12.10 r4 (2026-12-10)
 Fixed
 - The ice reflects the boards and players again, like on a PS4.

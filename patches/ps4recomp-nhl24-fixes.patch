@@ -6500,3 +6500,660 @@ diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm b/pkg/runtime/
      "Renderer (after a restart):", "Metal 3 (default)", "Metal 4 (experimental)",
      "Sharpening:", "Off", "Low", "Medium", "High"};
  
+diff -ruN a/pkg/runtime/core/ps4_settings_file.c b/pkg/runtime/core/ps4_settings_file.c
+--- a/pkg/runtime/core/ps4_settings_file.c	2026-12-11 01:35:52
++++ b/pkg/runtime/core/ps4_settings_file.c	2026-12-11 01:35:52
+@@ -7,8 +7,8 @@
+ 
+ #define SETTINGS_FILE_MAX (64 * 1024)
+ 
+-static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face", "metal", "sharpen"};
+-#define NOWNED 8
++static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face", "metal", "sharpen", "nextgame"};
++#define NOWNED 9
+ 
+ static int owned_value(const Ps4SettingsFile *s, int k) {
+     switch (k) {
+@@ -19,7 +19,8 @@
+     case 4: return s->vibration != 0;
+     case 5: return s->swap_face != 0;
+     case 6: return s->metal == 3 || s->metal == 4 ? s->metal : 0;
+-    default: return s->sharpen >= 0 && s->sharpen <= 3 ? s->sharpen : 0;
++    case 7: return s->sharpen >= 0 && s->sharpen <= 3 ? s->sharpen : 0;
++    default: return s->nextgame != 0;
+     }
+ }
+ 
+@@ -49,6 +50,7 @@
+         else if (!strcmp(key, "hud")) s->hud = v != 0;
+         else if (!strcmp(key, "vibration")) s->vibration = v != 0;
+         else if (!strcmp(key, "swap_face")) s->swap_face = v != 0;
++        else if (!strcmp(key, "nextgame")) s->nextgame = v != 0;
+         else if (!strcmp(key, "sharpen")) s->sharpen = v >= 0 && v <= 3 ? v : 0;
+         else if (!strcmp(key, "metal")) s->metal = (v == 3 || v == 4) ? v : 0;
+     }
+diff -ruN a/pkg/runtime/core/ps4_settings_file.h b/pkg/runtime/core/ps4_settings_file.h
+--- a/pkg/runtime/core/ps4_settings_file.h	2026-12-11 01:35:52
++++ b/pkg/runtime/core/ps4_settings_file.h	2026-12-11 01:35:52
+@@ -17,6 +17,7 @@
+     int vibration; // controller rumble, 0 or 1
+     int swap_face; // NHL24/24mac: swap A/B and X/Y of Xbox-style controllers, 0 or 1
+     int sharpen; // NHL24/24mac: RCAS sharpening of the presented frame, 0 off, 1 low, 2 medium, 3 high
++    int nextgame; // NHL24/24mac: Play Now defaults to the favorite team's next real game, 0 or 1
+     int metal;   // renderer backend 3 or 4; 0 when the file has none (automatic). The settings window sets it.
+ } Ps4SettingsFile;
+ 
+diff -ruN a/pkg/runtime/core/recomp_runtime.h b/pkg/runtime/core/recomp_runtime.h
+--- a/pkg/runtime/core/recomp_runtime.h	2026-12-11 01:35:52
++++ b/pkg/runtime/core/recomp_runtime.h	2026-12-11 01:35:52
+@@ -147,6 +147,8 @@
+ int ps4_host_setting_sharpen(void);
+ int ps4_host_setting_hud(void);
+ int ps4_host_setting_vibration(void); // rumble; read on every pad read
++int ps4_host_setting_nextgame(void); // NHL24/24mac: Play Now next-real-game default (settings)
++void ps4_nhl24_nextgame_apply(int enabled); // installs or removes the Play Now hook in /download0
+ int ps4_host_setting_swap_face(void); // NHL24/24mac: A<->B, X<->Y on controllers; read on every pad read
+ // The settings window as a sheet of the game window (NSWindow). Main thread only; closed runs on
+ // it once the window and the questions after it are gone. ps4_host_settings_available: false when
+diff -ruN a/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame.m b/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame.m
+--- a/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame.m	1969-12-31 16:00:00
++++ b/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame.m	2026-12-11 01:35:52
+@@ -0,0 +1,249 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// NHL24/24mac: the real NHL schedule in NHL 24 (Settings > "Real NHL schedule ...", PS4_NHL24_NEXTGAME=0/1):
++//   - Play Now defaults to the player's favorite team's next real NHL game;
++//   - the main menu's message tile (For You tab) shows what is new in 24mac, then today's and
++//     tomorrow's games, flipping pages.
++//
++// NHL 24 loads its UI Lua from the game data, but for a module without a dependency list (.lreq) it
++// first looks for one in /download0 (the live-update folder). Two such modules load our hooks:
++//   - /lua/dropdownfilter/leaguefilter.lua (game setup screen) -> mac24nextgame.lua: when Play Now opens
++//     fresh and the favorite team (the default home team) has an upcoming game, that game's teams;
++//   - /lua/dynamicmessages/retrievedynamicmessages.lua (main menu) -> mac24tile.lua: replaces the home
++//     tile's messages (offline: the default Accessibility message) with pages of games.
++// Both hooks load the schedule, mac24schedule.lua, through their own .lreq.
++//
++// At startup the schedule of the next weeks is fetched in the background from the NHL's public schedule
++// (api-web.nhle.com, no personal data is sent) and written to mac24schedule.lua, and to
++// mac24schedule.cache for an offline start. With the setting off, the files are removed.
++#import <Foundation/Foundation.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include "ps4_nhl24_nextgame_lua.h"
++
++bool ps4_current_game_key(char *out, size_t out_size);
++
++#define UI_SUBDIR "/nhl/ui"
++#define LEAGUEFILTER_LREQ "/lua/dropdownfilter/leaguefilter.lreq"
++#define HOOK_DIR "/features/gamesetup/vvm"
++#define DYNMSG_LREQ "/lua/dynamicmessages/retrievedynamicmessages.lreq"
++
++static const char kLeagueFilterLreq[] = "[\n    \"/features/gamesetup/vvm/mac24nextgame.lua\"\n]";
++static const char kDynMsgLreq[] = "[\n    \"/features/gamesetup/vvm/mac24tile.lua\"\n]";
++// The first cards of the main-menu tile: what is new in this 24mac release, one item per card (update for
++// each release; keep the items short, the tile shrinks long text).
++#define NEWS_LUA "    news = { title = \"WHAT'S NEW IN 24MAC\", lines = { \"Real ice reflections are back\", \"Metal 4 renderer (Settings)\", \"Play Now: 2026-27 NHL schedule\", \"Real NHL games on this tile\" } },\n"
++static const char kHookLreq[] = "[\n    \"/features/gamesetup/vvm/mac24schedule.lua\"\n]";
++
++static bool is_nhl24(void) {
++    char key[256];
++    if (!ps4_current_game_key(key, sizeof(key))) return false;
++    return strstr(key, "CUSA37933") != NULL;
++}
++
++// The host folder of /download0, as ps4_app_content.c makes it.
++static NSString *download0_dir(void) {
++    const char *env_dir = getenv("PS4_DOWNLOAD0_DIR");
++    if (env_dir && *env_dir) return @(env_dir);
++    const char *data_dir = getenv("PS4RECOMP_DATA_DIR");
++    if (data_dir && *data_dir) return [NSString stringWithFormat:@"%s/download0/CUSA37933", data_dir];
++    const char *home = getenv("HOME");
++    if (home && *home)
++        return [NSString stringWithFormat:@"%s/Library/Application Support/PS4Recomp/download0/CUSA37933", home];
++    return @"/tmp/PS4Recomp/download0/CUSA37933";
++}
++
++static bool write_text(NSString *path, const char *text) {
++    NSFileManager *fm = [NSFileManager defaultManager];
++    [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
++        withIntermediateDirectories:YES attributes:nil error:nil];
++    NSData *d = [NSData dataWithBytes:text length:strlen(text)];
++    NSData *old = [NSData dataWithContentsOfFile:path];
++    if (old && [old isEqualToData:d]) return true;
++    return [d writeToFile:path atomically:YES];
++}
++
++static NSDictionary *fetch_json(NSString *url) {
++    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
++    req.timeoutInterval = 10;
++    [req setValue:@"24mac" forHTTPHeaderField:@"User-Agent"];
++    __block NSData *body = nil;
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
++    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
++    cfg.timeoutIntervalForResource = 15;
++    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
++    [[session dataTaskWithRequest:req
++                completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
++                    NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
++                    if (!err && [http isKindOfClass:[NSHTTPURLResponse class]] && http.statusCode == 200) body = data;
++                    dispatch_semaphore_signal(done);
++                }] resume];
++    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
++    [session finishTasksAndInvalidate];
++    if (!body) return nil;
++    id j = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
++    return [j isKindOfClass:[NSDictionary class]] ? j : nil;
++}
++
++static NSString *abbrev(id team) {
++    if (![team isKindOfClass:[NSDictionary class]]) return nil;
++    id a = team[@"abbrev"];
++    if (![a isKindOfClass:[NSString class]]) return nil;
++    // only letters: the value goes into a Lua string
++    NSCharacterSet *bad = [[NSCharacterSet letterCharacterSet] invertedSet];
++    if ([a length] == 0 || [a length] > 4 || [a rangeOfCharacterFromSet:bad].location != NSNotFound) return nil;
++    return [a uppercaseString];
++}
++
++// A game: @[start NSDate, home, away, started NSNumber(bool)].
++// Fetches the regular-season and playoff games of the next ~3 weeks (today's included), or nil.
++static NSArray *fetch_games(void) {
++    NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
++    NSMutableArray *games = [NSMutableArray array];
++    NSString *url = @"https://api-web.nhle.com/v1/schedule/now";
++    bool any = false;
++    for (int week = 0; week < 3 && url; week++) {
++        NSDictionary *d = fetch_json(url);
++        if (!d) break;
++        any = true;
++        url = nil;
++        for (NSDictionary *day in d[@"gameWeek"]) {
++            if (![day isKindOfClass:[NSDictionary class]]) continue;
++            for (NSDictionary *g in day[@"games"]) {
++                if (![g isKindOfClass:[NSDictionary class]]) continue;
++                const int type = [g[@"gameType"] intValue];
++                NSString *state = g[@"gameState"];
++                if ((type != 2 && type != 3) || ![state isKindOfClass:[NSString class]]) continue;
++                NSDate *start = [g[@"startTimeUTC"] isKindOfClass:[NSString class]] ? [iso dateFromString:g[@"startTimeUTC"]] : nil;
++                NSString *h = abbrev(g[@"homeTeam"]), *a = abbrev(g[@"awayTeam"]);
++                if (!start || !h || !a) continue;
++                const bool started = !([state isEqualToString:@"FUT"] || [state isEqualToString:@"PRE"]);
++                [games addObject:@[ start, h, a, @(started) ]];
++            }
++        }
++        id next = d[@"nextStartDate"];
++        if ([next isKindOfClass:[NSString class]] && [next length] == 10)
++            url = [@"https://api-web.nhle.com/v1/schedule/" stringByAppendingString:next];
++    }
++    if (!any) return nil;
++    [games sortUsingComparator:^NSComparisonResult(NSArray *x, NSArray *y) { return [x[0] compare:y[0]]; }];
++    return games;
++}
++
++// The cache (one game per line: start time, home, away, started) lets an offline start rebuild the schedule.
++static void write_cache(NSString *path, NSArray *games) {
++    NSMutableString *out = [NSMutableString string];
++    for (NSArray *g in games)
++        [out appendFormat:@"%.0f\t%@\t%@\t%d\n", [g[0] timeIntervalSince1970], g[1], g[2], [g[3] boolValue]];
++    write_text(path, out.UTF8String);
++}
++
++static NSArray *read_cache(NSString *path) {
++    NSString *s = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
++    if (!s) return nil;
++    NSCharacterSet *bad = [[NSCharacterSet letterCharacterSet] invertedSet];
++    NSMutableArray *games = [NSMutableArray array];
++    for (NSString *line in [s componentsSeparatedByString:@"\n"]) {
++        NSArray *f = [line componentsSeparatedByString:@"\t"];
++        if (f.count != 4) continue;
++        NSString *h = f[1], *a = f[2];
++        if (h.length == 0 || a.length == 0 || h.length > 4 || a.length > 4 ||
++            [h rangeOfCharacterFromSet:bad].location != NSNotFound || [a rangeOfCharacterFromSet:bad].location != NSNotFound)
++            continue;
++        [games addObject:@[ [NSDate dateWithTimeIntervalSince1970:[f[0] doubleValue]], h, a, @([f[3] intValue] != 0) ]];
++    }
++    return games;
++}
++
++// Writes mac24schedule.lua: games = the games that have not started, soonest first (Play Now hook);
++// days = today's and tomorrow's games in local time (main-menu tile hook). Returns the number of upcoming games.
++static int write_schedule(NSString *path, NSArray *games) {
++    NSDate *now = [NSDate date];
++    NSLocale *posix = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
++    NSDateFormatter *ymd = [[NSDateFormatter alloc] init], *hm = [[NSDateFormatter alloc] init],
++                    *dayName = [[NSDateFormatter alloc] init];
++    ymd.locale = hm.locale = dayName.locale = posix;
++    ymd.dateFormat = @"yyyyMMdd";
++    hm.dateFormat = @"h:mm a"; // "4:00 PM": the tile hook shortens it to "4p"
++    dayName.dateFormat = @"EEE MMM d yyyy"; // the year: this season's schedule, not 2023-24
++    NSMutableString *out = [NSMutableString stringWithString:@"-- 24mac: NHL games from the NHL public schedule\nreturn {\n" NEWS_LUA "    games = {\n"];
++    int upcoming = 0;
++    for (NSArray *g in games) {
++        if ([g[3] boolValue] || [g[0] compare:now] != NSOrderedDescending) continue;
++        [out appendFormat:@"        { d = %@, h = \"%@\", a = \"%@\" },\n", [ymd stringFromDate:g[0]], g[1], g[2]];
++        upcoming++;
++    }
++    [out appendString:@"    },\n    days = {\n"];
++    NSCalendar *cal = [NSCalendar currentCalendar];
++    for (int n = 0; n < 2; n++) {
++        NSDate *day = [cal dateByAddingUnit:NSCalendarUnitDay value:n toDate:now options:0];
++        NSMutableArray *lines = [NSMutableArray array];
++        for (NSArray *g in games)
++            if ([cal isDate:g[0] inSameDayAsDate:day])
++                [lines addObject:[NSString stringWithFormat:@"\"%@ @ %@  %@\"", g[2], g[1], [hm stringFromDate:g[0]]]];
++        if (lines.count == 0) continue;
++        [out appendFormat:@"        { label = \"%@\", lines = { %@ } },\n", [dayName stringFromDate:day].uppercaseString,
++                          [lines componentsJoinedByString:@", "]];
++    }
++    [out appendString:@"    }\n}\n"];
++    write_text(path, out.UTF8String);
++    return upcoming;
++}
++
++static void remove_files(NSString *ui) {
++    NSFileManager *fm = [NSFileManager defaultManager];
++    NSString *lf = [ui stringByAppendingString:@LEAGUEFILTER_LREQ];
++    NSString *cur = [NSString stringWithContentsOfFile:lf encoding:NSUTF8StringEncoding error:nil];
++    bool any = false;
++    if (cur && [cur containsString:@"mac24nextgame"]) any |= [fm removeItemAtPath:lf error:nil];
++    NSString *dm = [ui stringByAppendingString:@DYNMSG_LREQ];
++    cur = [NSString stringWithContentsOfFile:dm encoding:NSUTF8StringEncoding error:nil];
++    if (cur && [cur containsString:@"mac24tile"]) any |= [fm removeItemAtPath:dm error:nil];
++    for (NSString *n in @[ @"mac24nextgame.lua", @"mac24nextgame.lreq", @"mac24tile.lua", @"mac24tile.lreq",
++                           @"mac24schedule.lua", @"mac24schedule.cache", @"mac24days.lua" ])
++        any |= [fm removeItemAtPath:[NSString stringWithFormat:@"%@" HOOK_DIR "/%@", ui, n] error:nil];
++    if (any) fprintf(stderr, "[nhl24-nextgame] off: removed the Play Now and main-menu hooks\n");
++}
++
++void ps4_nhl24_nextgame_apply(int enabled) {
++    static atomic_bool fetched;
++    @autoreleasepool {
++        if (!is_nhl24()) return;
++        NSString *ui = [download0_dir() stringByAppendingString:@UI_SUBDIR];
++        if (!enabled) {
++            remove_files(ui);
++            return;
++        }
++        NSString *hook = [ui stringByAppendingString:@HOOK_DIR];
++        NSString *sched = [hook stringByAppendingPathComponent:@"mac24schedule.lua"];
++        const bool ok = write_text([hook stringByAppendingPathComponent:@"mac24nextgame.lua"], kNextgameLua) &&
++                        write_text([hook stringByAppendingPathComponent:@"mac24nextgame.lreq"], kHookLreq) &&
++                        ([[NSFileManager defaultManager] fileExistsAtPath:sched] ||
++                         write_text(sched, "return {\n" NEWS_LUA "    games = {}\n}\n")) &&
++                        write_text([hook stringByAppendingPathComponent:@"mac24tile.lua"], kTileLua) &&
++                        write_text([hook stringByAppendingPathComponent:@"mac24tile.lreq"], kHookLreq) &&
++                        write_text([ui stringByAppendingString:@LEAGUEFILTER_LREQ], kLeagueFilterLreq) &&
++                        write_text([ui stringByAppendingString:@DYNMSG_LREQ], kDynMsgLreq);
++        if (!ok) {
++            fprintf(stderr, "[nhl24-nextgame] could not write the Play Now and main-menu hooks to %s\n", ui.UTF8String);
++            return;
++        }
++        if (atomic_exchange(&fetched, true)) return;
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++            @autoreleasepool {
++                NSString *cache = [hook stringByAppendingPathComponent:@"mac24schedule.cache"];
++                NSArray *games = fetch_games();
++                if (games) {
++                    write_cache(cache, games);
++                    fprintf(stderr, "[nhl24-nextgame] schedule: %d upcoming games\n", write_schedule(sched, games));
++                } else if ((games = read_cache(cache))) {
++                    fprintf(stderr, "[nhl24-nextgame] offline: %d upcoming games from the last schedule\n", write_schedule(sched, games));
++                } else {
++                    fprintf(stderr, "[nhl24-nextgame] offline and no saved schedule\n");
++                }
++            }
++        });
++    }
++}
+diff -ruN a/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame_lua.h b/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame_lua.h
+--- a/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame_lua.h	1969-12-31 16:00:00
++++ b/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame_lua.h	2026-12-11 01:35:52
+@@ -0,0 +1,206 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Generated from nextgame/mac24nextgame.lua and nextgame/mac24tile.lua (24mac): the Lua hooks that
++// ps4_nhl24_nextgame.m installs in /download0.
++#pragma once
++static const char kNextgameLua[] =
++    "-- 24mac: Play Now defaults to your favorite team's next real NHL game.\n"
++    "-- Loaded from /download0 (the game's live-update folder) inside the game setup screen, as a dependency of\n"
++    "-- /lua/dropdownfilter/leaguefilter.lua. Delete the folder to turn it off.\n"
++    "-- When Play Now (offline) opens fresh, the default home team is the player's favorite team. If the schedule\n"
++    "-- has an upcoming game for that team, the reply that fills the screen gets that game's home and away teams.\n"
++    "local Schedule = ...\n"
++    "\n"
++    "local M = { version = 3 }\n"
++    "if type(Schedule) ~= \"table\" or type(Schedule.games) ~= \"table\" then return M end\n"
++    "\n"
++    "local ALIAS = { UTA = \"ARI\", UTAH = \"ARI\" }   -- NHL abbreviations that differ from NHL 24's\n"
++    "\n"
++    "local function up(s) return string.upper(tostring(s or \"\")) end\n"
++    "\n"
++    "local function applySchedule(gs, teams)\n"
++    "    local favId = gs.HomeTeamId\n"
++    "    local fav = nil\n"
++    "    for i = 1, #teams do if teams[i].TeamId == favId then fav = teams[i] end end\n"
++    "    if fav == nil then return end\n"
++    "    local function byAbbr(abbr)\n"
++    "        abbr = ALIAS[abbr] or abbr\n"
++    "        for i = 1, #teams do\n"
++    "            local t = teams[i]\n"
++    "            if t.LeagueId == fav.LeagueId and up(t.AbbrName) == abbr then return t end\n"
++    "        end\n"
++    "        return nil\n"
++    "    end\n"
++    "    local favAbbr = up(fav.AbbrName)\n"
++    "    for i = 1, #Schedule.games do\n"
++    "        local g = Schedule.games[i]\n"
++    "        local h, a = ALIAS[g.h] or g.h, ALIAS[g.a] or g.a\n"
++    "        if h == favAbbr or a == favAbbr then\n"
++    "            local ht, at = byAbbr(h), byAbbr(a)\n"
++    "            if ht and at then\n"
++    "                gs.HomeTeamId = ht.TeamId\n"
++    "                gs.AwayTeamId = at.TeamId\n"
++    "                gs.HomeJerseyId = nil\n"
++    "                gs.AwayJerseyId = nil\n"
++    "            end\n"
++    "            return\n"
++    "        end\n"
++    "    end\n"
++    "end\n"
++    "\n"
++    "local function patchGameSetup(GameSetup)\n"
++    "    local orig = rawget(GameSetup, \"handleInitialSidesInfo\")\n"
++    "    rawset(GameSetup, \"handleInitialSidesInfo\", function(self, success, output, ...)\n"
++    "        if success and self.mPlayMode == \"PLAY_NOW_OFFLINE\" and not self.mIsHospitality\n"
++    "           and type(output) == \"table\" and type(output.GameSetup) == \"table\" and type(output.Teams) == \"table\"\n"
++    "           and output.GameSetup.HomeLeagueId == nil then\n"
++    "            pcall(applySchedule, output.GameSetup, output.Teams)\n"
++    "        end\n"
++    "        return orig(self, success, output, ...)\n"
++    "    end)\n"
++    "end\n"
++    "\n"
++    "-- GameSetup:new() calls setmetatable(o, GameSetup): patch the class the first time it is used.\n"
++    "if type(setmetatable) == \"function\" and not rawget(_G or {}, \"__mac24nextgame\") then\n"
++    "    local patched = {}\n"
++    "    local origSetmetatable = setmetatable\n"
++    "    origSetmetatable(patched, { __mode = \"k\" })\n"
++    "    local function wrapped(t, mt)\n"
++    "        if type(mt) == \"table\" and not patched[mt] then\n"
++    "            patched[mt] = true\n"
++    "            if type(rawget(mt, \"handleInitialSidesInfo\")) == \"function\" and type(rawget(mt, \"_GetTeamsData\")) == \"function\" then\n"
++    "                pcall(patchGameSetup, mt)\n"
++    "            end\n"
++    "        end\n"
++    "        return origSetmetatable(t, mt)\n"
++    "    end\n"
++    "    setmetatable = wrapped\n"
++    "    if type(_G) == \"table\" then rawset(_G, \"setmetatable\", wrapped); rawset(_G, \"__mac24nextgame\", true) end\n"
++    "end\n"
++    "\n"
++    "return M\n";
++static const char kTileLua[] =
++    "-- 24mac: the main menu's message tile (For You tab) shows today's and tomorrow's NHL games instead of\n"
++    "-- the offline default message. Loaded from /download0 as a dependency of\n"
++    "-- /lua/dynamicmessages/retrievedynamicmessages.lua. Delete the files to turn it off.\n"
++    "local Schedule = ...\n"
++    "\n"
++    "local M = { version = 1 }\n"
++    "if type(Schedule) ~= \"table\" then return M end\n"
++    "local DAYS = type(Schedule.days) == \"table\" and Schedule.days or {}\n"
++    "local NEWS = type(Schedule.news) == \"table\" and Schedule.news or nil\n"
++    "if #DAYS == 0 and NEWS == nil then return M end\n"
++    "\n"
++    "local function copy(t)\n"
++    "    local c = {}\n"
++    "    if type(t) == \"table\" then for k, v in pairs(t) do c[k] = v end end\n"
++    "    return c\n"
++    "end\n"
++    "\n"
++    "-- \"NYI @ CAR  4:00 PM\" -> \"NYI@CAR\", \"4p\" (\"7:30 PM\" -> \"7:30p\")\n"
++    "local function split(line)\n"
++    "    local a, h, hh, mm, ap = string.match(line, \"^(%a+) @ (%a+)%s+(%d+):(%d+) (%a)\")\n"
++    "    if not a then return line, \"\" end\n"
++    "    return a .. \"@\" .. h, hh .. ((mm ~= \"00\") and (\":\" .. mm) or \"\") .. string.lower(ap)\n"
++    "end\n"
++    "\n"
++    "-- One day's games as words, grouped by start time (\"4p NYI@CAR\", \"NYR@DET\", \"7p LAK@SJS\").\n"
++    "local function dayWords(day)\n"
++    "    local out, lastTime = {}, nil\n"
++    "    for _, line in ipairs(day.lines or {}) do\n"
++    "        local game, t = split(line)\n"
++    "        if t ~= lastTime then out[#out + 1] = t .. \" \" .. game; lastTime = t\n"
++    "        else out[#out + 1] = game end\n"
++    "    end\n"
++    "    return out\n"
++    "end\n"
++    "\n"
++    "local GAMES_PER_LINE = 3\n"
++    "local LINES_PER_PAGE = 2\n"
++    "\n"
++    "-- One message per page: the day in the header, 2 lines of 3 games in the body. The tile flips through\n"
++    "-- them on its own (and with R).\n"
++    "local function card(template, id, header, body)\n"
++    "    local m = copy(template)\n"
++    "    m.Link = nil\n"
++    "    m.CustomMessage = nil\n"
++    "    m.MessageId = id\n"
++    "    m.Header = copy(template.Header)\n"
++    "    m.Header.Text = header\n"
++    "    m.Header.Image = nil\n"
++    "    m.Header.ImagePath = nil\n"
++    "    m.ImageAssetId = nil\n"
++    "    m.ImagePath = nil\n"
++    "    m.ImageUri = nil\n"
++    "    m.Body = copy(template.Body)\n"
++    "    m.Body.Text = body\n"
++    "    return m\n"
++    "end\n"
++    "\n"
++    "local function buildList(template)\n"
++    "    local list = {}\n"
++    "    -- first card: what's new in 24mac\n"
++    "    if NEWS and type(NEWS.lines) == \"table\" and #NEWS.lines > 0 then\n"
++    "        -- all items on one card, two per line (the tile shows two lines well)\n"
++    "        local rows = {}\n"
++    "        for i = 1, #NEWS.lines, 2 do\n"
++    "            rows[#rows + 1] = tostring(NEWS.lines[i]) .. (NEWS.lines[i + 1] and (\"   ·   \" .. tostring(NEWS.lines[i + 1])) or \"\")\n"
++    "        end\n"
++    "        list[#list + 1] = card(template, 7240000, tostring(NEWS.title or \"WHAT'S NEW IN 24MAC\"), table.concat(rows, \"\\n\"))\n"
++    "    end\n"
++    "    for _, day in ipairs(DAYS) do\n"
++    "        local ws = dayWords(day)\n"
++    "        local perPage = GAMES_PER_LINE * LINES_PER_PAGE\n"
++    "        local pages = math.ceil(#ws / perPage)\n"
++    "        for p = 1, pages do\n"
++    "            local rows, row = {}, {}\n"
++    "            for i = (p - 1) * perPage + 1, math.min(p * perPage, #ws) do\n"
++    "                row[#row + 1] = ws[i]\n"
++    "                if #row == GAMES_PER_LINE then rows[#rows + 1] = table.concat(row, \"   \"); row = {} end\n"
++    "            end\n"
++    "            if #row > 0 then rows[#rows + 1] = table.concat(row, \"   \") end\n"
++    "            local m = card(template, 7240000 + #list, day.label .. ((pages > 1) and (\"   \" .. p .. \"/\" .. pages) or \"\"),\n"
++    "                           table.concat(rows, \"\\n\"))\n"
++    "            list[#list + 1] = m\n"
++    "        end\n"
++    "    end\n"
++    "    return list\n"
++    "end\n"
++    "\n"
++    "local function patch(R)\n"
++    "    local orig = rawget(R, \"_OnMessageDataResponse\")\n"
++    "    rawset(R, \"_OnMessageDataResponse\", function(self, success, output, ...)\n"
++    "        if self.mContext == \"HOME\" and self.mContextId == 12 then\n"
++    "            local ok, newOutput = pcall(function()\n"
++    "                local old = success and output and output.ResponseAsMapByUniqueId and output.ResponseAsMapByUniqueId.Messages\n"
++    "                            and output.ResponseAsMapByUniqueId.Messages.Output or nil\n"
++    "                local template = (old and old.MessageList and old.MessageList[1]) or { Header = {}, Body = {} }\n"
++    "                local list = buildList(template)\n"
++    "                if #list == 0 then return nil end\n"
++    "                return { ResponseAsMapByUniqueId = { Messages = { Output = {\n"
++    "                    MessageList = list,\n"
++    "                    CallbackDelay = old and old.CallbackDelay or nil } } } }\n"
++    "            end)\n"
++    "            if ok and newOutput then return orig(self, true, newOutput, ...) end\n"
++    "        end\n"
++    "        return orig(self, success, output, ...)\n"
++    "    end)\n"
++    "end\n"
++    "\n"
++    "if type(setmetatable) == \"function\" and not rawget(_G or {}, \"__mac24tile\") then\n"
++    "    local patched = {}\n"
++    "    local origSetmetatable = setmetatable\n"
++    "    origSetmetatable(patched, { __mode = \"k\" })\n"
++    "    local function wrapped(t, mt)\n"
++    "        if type(mt) == \"table\" and not patched[mt] then\n"
++    "            patched[mt] = true\n"
++    "            if type(rawget(mt, \"_OnMessageDataResponse\")) == \"function\" and type(rawget(mt, \"LoadSingleImage\")) == \"function\" then\n"
++    "                pcall(patch, mt)\n"
++    "            end\n"
++    "        end\n"
++    "        return origSetmetatable(t, mt)\n"
++    "    end\n"
++    "    setmetatable = wrapped\n"
++    "    if type(_G) == \"table\" then rawset(_G, \"setmetatable\", wrapped); rawset(_G, \"__mac24tile\", true) end\n"
++    "end\n"
++    "\n"
++    "return M\n";
+diff -ruN a/pkg/runtime/modules/libSceSystemService/ps4_settings.m b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings.m	2026-12-11 01:35:52
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings.m	2026-12-11 01:35:52
+@@ -88,14 +88,19 @@
+ 
+ // The stored choice, and the values in use: environment variables override the choice, and a
+ // changed language or Pro mode is in use after a restart.
+-static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0, .swap_face = 0};
++static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0, .swap_face = 0, .nextgame = 1};
+ static int g_lang, g_pro, g_metal; // g_metal: the renderer in use (3 or 4, 0 default)
+ static atomic_int g_upscale;
+ static atomic_int g_sharpen; // 0 off .. 3 high // 0 native, 1 window size, 2 1440p, 3 4K (MetalFX)
+-static atomic_bool g_hud, g_vibration, g_swap_face;
++static atomic_bool g_hud, g_vibration, g_swap_face, g_nextgame;
+ static bool g_settings_ready;
+-static struct { bool lang, pro, upscale, hud, vibration, swap_face, metal, sharpen; } g_locked; // set by the environment
++static struct { bool lang, pro, upscale, hud, vibration, swap_face, metal, sharpen, nextgame; } g_locked; // set by the environment
+ 
++static bool is_nhl24(void) {
++    char key[256];
++    return ps4_current_game_key(key, sizeof(key)) && strstr(key, "CUSA37933") != NULL;
++}
++
+ static bool env_set(const char *name) {
+     const char *e = getenv(name);
+     return e && *e;
+@@ -141,7 +146,7 @@
+ @property(nonatomic) NSPopUpButton *res;  // the items' tags are upscale modes
+ @property(nonatomic) NSPopUpButton *metal; // tags 3 and 4
+ @property(nonatomic) NSPopUpButton *sharpen; // tags 0..3
+-@property(nonatomic) NSButton *pro, *upscale, *hud, *vibration, *swap_face, *remember;
++@property(nonatomic) NSButton *pro, *upscale, *hud, *vibration, *swap_face, *nextgame, *remember;
+ @end
+ 
+ @implementation PS4SettingsForm
+@@ -218,12 +223,14 @@
+     f.hud = checkbox(ST_HUD, s->hud, g_locked.hud);
+     f.vibration = checkbox(ST_VIBRATION, s->vibration, g_locked.vibration);
+     f.swap_face = checkbox(ST_SWAP_FACE, s->swap_face, g_locked.swap_face);
++    f.nextgame = checkbox(ST_NEXTGAME, s->nextgame, g_locked.nextgame);
+     f.remember = checkbox(ST_REMEMBER, true, false);
+     NSStackView *stack = [NSStackView stackViewWithViews:@[
+         [NSTextField labelWithString:text(ST_LANGUAGE)], f.lang, [NSTextField labelWithString:text(ST_RESOLUTION)], f.res,
+         [NSTextField labelWithString:text(ST_SHARPEN)], f.sharpen,
+         [NSTextField labelWithString:text(ST_RENDERER)], f.metal, f.pro, f.hud, f.vibration, f.swap_face, f.remember
+     ]];
++    if (is_nhl24()) [stack insertArrangedSubview:f.nextgame atIndex:[stack.arrangedSubviews indexOfObject:f.remember]];
+     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+     stack.alignment = NSLayoutAttributeLeading;
+     stack.spacing = 8;
+@@ -254,6 +261,7 @@
+     if (!g_locked.hud) s->hud = f.hud.state == NSControlStateValueOn;
+     if (!g_locked.vibration) s->vibration = f.vibration.state == NSControlStateValueOn;
+     if (!g_locked.swap_face) s->swap_face = f.swap_face.state == NSControlStateValueOn;
++    if (!g_locked.nextgame) s->nextgame = f.nextgame.state == NSControlStateValueOn;
+ }
+ 
+ // What the form shows: the stored choice, and the value in use for an option the environment sets.
+@@ -267,6 +275,7 @@
+     if (g_locked.hud) s.hud = atomic_load(&g_hud);
+     if (g_locked.vibration) s.vibration = atomic_load(&g_vibration);
+     if (g_locked.swap_face) s.swap_face = atomic_load(&g_swap_face);
++    if (g_locked.nextgame) s.nextgame = atomic_load(&g_nextgame);
+     return s;
+ }
+ 
+@@ -301,6 +310,7 @@
+     g_locked.hud = env_set("MTL_HUD_ENABLED");
+     g_locked.vibration = env_set("PS4_VIBRATION");
+     g_locked.swap_face = env_set("PS4_SWAP_FACE");
++    g_locked.nextgame = env_set("PS4_NHL24_NEXTGAME");
+     g_locked.metal = env_set("PS4_GNM_METAL");
+     g_locked.sharpen = env_set("PS4_SHARPEN");
+     if (g_locked.sharpen) {
+@@ -322,6 +332,7 @@
+     atomic_store(&g_hud, g_locked.hud && strcmp(getenv("MTL_HUD_ENABLED"), "0") != 0);
+     atomic_store(&g_vibration, g_locked.vibration && strcmp(getenv("PS4_VIBRATION"), "0") != 0);
+     atomic_store(&g_swap_face, g_locked.swap_face && strcmp(getenv("PS4_SWAP_FACE"), "0") != 0);
++    atomic_store(&g_nextgame, g_locked.nextgame && strcmp(getenv("PS4_NHL24_NEXTGAME"), "0") != 0);
+ 
+     const bool option_held = ([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0;
+     if ((!stored || option_held) && ps4_host_settings_available() && !getenv("PS4_LANG")) {
+@@ -342,7 +353,9 @@
+     if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+     if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
+     if (!g_locked.swap_face) atomic_store(&g_swap_face, s.swap_face != 0);
++    if (!g_locked.nextgame) atomic_store(&g_nextgame, s.nextgame != 0);
+     g_settings_ready = true;
++    ps4_nhl24_nextgame_apply(atomic_load(&g_nextgame));
+     static const char *const kRes[8] = {"off (native)", "to the window size", "to 1440p", "to 4K", "to 1080p", "", "", ""};
+     fprintf(stderr, "[ps4-settings] sharpening %d (0 off .. 3 high)\n", atomic_load(&g_sharpen));
+     fprintf(stderr, "[ps4-settings] renderer %s\n", g_metal == 4 ? "Metal 4" : g_metal == 3 ? "Metal 3" : "default");
+@@ -398,6 +411,10 @@
+         if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+         if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
+         if (!g_locked.swap_face) atomic_store(&g_swap_face, s.swap_face != 0);
++        if (!g_locked.nextgame) {
++            atomic_store(&g_nextgame, s.nextgame != 0);
++            ps4_nhl24_nextgame_apply(s.nextgame != 0);
++        }
+         if (!g_locked.sharpen) atomic_store(&g_sharpen, s.sharpen >= 0 && s.sharpen <= 3 ? s.sharpen : 0);
+         if (f.remember.state != NSControlStateValueOn) {
+             // Only for this run: the language, Pro mode and renderer cannot change in it.
+@@ -464,4 +481,9 @@
+ int ps4_host_setting_swap_face(void) {
+     ps4_host_settings_init();
+     return atomic_load(&g_swap_face);
++}
++
++int ps4_host_setting_nextgame(void) {
++    ps4_host_settings_init();
++    return atomic_load(&g_nextgame);
+ }
+diff -ruN a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c	2026-12-11 01:35:52
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c	2026-12-11 01:35:52
+@@ -14,8 +14,9 @@
+     "Settings…", "Quit %@", "Close Window",
+     "Swap A/B and X/Y buttons (Xbox-style controllers)",
+     "Resolution:", "1920×1080 (no upscaling)", "Window size (MetalFX)",
+-    "Renderer (after a restart):", "Metal 3 (default)", "Metal 4 (experimental)",
+-    "Sharpening:", "Off", "Low", "Medium", "High"};
++    "Renderer (after a restart):", "Metal 3 (default)", "Metal 4",
++    "Sharpening:", "Off", "Low", "Medium", "High",
++    "Real NHL schedule (Play Now opponent, games on the main menu)"};
+ 
+ static const char *const kJa[ST_COUNT] = {
+     "設定",
+diff -ruN a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h	2026-12-11 01:35:52
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h	2026-12-11 01:35:52
+@@ -35,6 +35,7 @@
+     ST_SHARPEN_LOW,
+     ST_SHARPEN_MED,
+     ST_SHARPEN_HIGH,
++    ST_NEXTGAME, // NHL24/24mac Play Now checkbox (English only)
+     ST_COUNT
+ } Ps4SettingsText;
+ 

@@ -7,6 +7,9 @@ No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
 
+New in 26.12.11 r1: Play Now starts with your favorite team's next real NHL game, and the main menu's message
+box shows what's new plus today's and tomorrow's NHL games (24mac downloads the NHL's public schedule; setting
+"Real NHL schedule", Cmd+, while playing). Metal 4 is no longer marked experimental.
 New in 26.12.10 r4: the ice reflects the boards and players again (they were switched off because
 they made the ice glow white; the r2 fix removed the cause).
 New in 26.12.10 r3: a Sharpening setting (Off/Low/Medium/High, Cmd+, while playing) for a crisper
