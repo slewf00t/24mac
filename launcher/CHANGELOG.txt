@@ -1,3 +1,15 @@
+24mac 26.12.10 r3 (2026-12-10)
+New
+- Sharpening setting (Cmd+, while playing): Off, Low, Medium or
+  High. It makes the picture crisper, especially with PS4 Pro mode
+  off. It uses AMD FidelityFX's sharpening (RCAS) and takes effect
+  right away.
+- Renderer setting: Metal 3 (default) or Metal 4 (experimental).
+  Metal 4 ran a full period smoothly in testing; it applies after a
+  restart. Macs that can't run Metal 4 keep using Metal 3.
+Includes engine changes: 24mac rebuilds the game after the update
+(about a minute).
+
 24mac 26.12.10 r2 (2026-12-10)
 Fixed
 - With PS4 Pro mode off, the ice looked dark before the opening

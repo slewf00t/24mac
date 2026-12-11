@@ -6076,3 +6076,394 @@ diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm b/pkg/runtime/
      ps4_host_quit(status); // as shim_exit
      break;
    }
+--- a/pkg/runtime/core/ps4_settings_file.c
++++ b/pkg/runtime/core/ps4_settings_file.c
+@@ -7,8 +7,8 @@
+ 
+ #define SETTINGS_FILE_MAX (64 * 1024)
+ 
+-static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face"};
+-#define NOWNED 6
++static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face", "metal", "sharpen"};
++#define NOWNED 8
+ 
+ static int owned_value(const Ps4SettingsFile *s, int k) {
+     switch (k) {
+@@ -17,7 +17,9 @@
+     case 2: return s->upscale >= 0 && s->upscale <= 4 ? s->upscale : 0;
+     case 3: return s->hud != 0;
+     case 4: return s->vibration != 0;
+-    default: return s->swap_face != 0;
++    case 5: return s->swap_face != 0;
++    case 6: return s->metal == 3 || s->metal == 4 ? s->metal : 0;
++    default: return s->sharpen >= 0 && s->sharpen <= 3 ? s->sharpen : 0;
+     }
+ }
+ 
+@@ -47,6 +49,7 @@
+         else if (!strcmp(key, "hud")) s->hud = v != 0;
+         else if (!strcmp(key, "vibration")) s->vibration = v != 0;
+         else if (!strcmp(key, "swap_face")) s->swap_face = v != 0;
++        else if (!strcmp(key, "sharpen")) s->sharpen = v >= 0 && v <= 3 ? v : 0;
+         else if (!strcmp(key, "metal")) s->metal = (v == 3 || v == 4) ? v : 0;
+     }
+     fclose(f);
+--- a/pkg/runtime/core/ps4_settings_file.h
++++ b/pkg/runtime/core/ps4_settings_file.h
+@@ -16,7 +16,8 @@
+     int hud;     // Metal performance HUD, 0 or 1
+     int vibration; // controller rumble, 0 or 1
+     int swap_face; // NHL24/24mac: swap A/B and X/Y of Xbox-style controllers, 0 or 1
+-    int metal;   // renderer backend 3 or 4; 0 when the file has none (automatic). Read only.
++    int sharpen; // NHL24/24mac: RCAS sharpening of the presented frame, 0 off, 1 low, 2 medium, 3 high
++    int metal;   // renderer backend 3 or 4; 0 when the file has none (automatic). The settings window sets it.
+ } Ps4SettingsFile;
+ 
+ // Reads path into s. lang, pro, upscale, hud and vibration keep their value in s when the file lacks them;
+--- a/pkg/runtime/core/recomp_runtime.h
++++ b/pkg/runtime/core/recomp_runtime.h
+@@ -148,6 +148,10 @@
+ int ps4_host_setting_pro_mode(void);
+ // Presentation options: they change while the game runs, read them every frame.
+ int ps4_host_setting_upscale(void);
++// The renderer chosen in the settings: 3 or 4, 0 for the default (Metal 3). Applies at startup.
++int ps4_host_setting_metal(void);
++// Sharpening of the presented frame: 0 off, 1 low, 2 medium, 3 high (applies at once).
++int ps4_host_setting_sharpen(void);
+ int ps4_host_setting_hud(void);
+ int ps4_host_setting_vibration(void); // rumble; read on every pad read
+ int ps4_host_setting_swap_face(void); // NHL24/24mac: A<->B, X<->Y on controllers; read on every pad read
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings.m
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
+@@ -89,11 +89,12 @@
+ // The stored choice, and the values in use: environment variables override the choice, and a
+ // changed language or Pro mode is in use after a restart.
+ static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0, .swap_face = 0};
+-static int g_lang, g_pro;
+-static atomic_int g_upscale; // 0 native, 1 window size, 2 1440p, 3 4K (MetalFX)
++static int g_lang, g_pro, g_metal; // g_metal: the renderer in use (3 or 4, 0 default)
++static atomic_int g_upscale;
++static atomic_int g_sharpen; // 0 off .. 3 high // 0 native, 1 window size, 2 1440p, 3 4K (MetalFX)
+ static atomic_bool g_hud, g_vibration, g_swap_face;
+ static bool g_settings_ready;
+-static struct { bool lang, pro, upscale, hud, vibration, swap_face; } g_locked; // set by the environment
++static struct { bool lang, pro, upscale, hud, vibration, swap_face, metal, sharpen; } g_locked; // set by the environment
+ 
+ static bool env_set(const char *name) {
+     const char *e = getenv(name);
+@@ -138,6 +139,8 @@
+ @property(nonatomic) NSAlert *alert;
+ @property(nonatomic) NSPopUpButton *lang; // the items' tags are Orbis codes
+ @property(nonatomic) NSPopUpButton *res;  // the items' tags are upscale modes
++@property(nonatomic) NSPopUpButton *metal; // tags 3 and 4
++@property(nonatomic) NSPopUpButton *sharpen; // tags 0..3
+ @property(nonatomic) NSButton *pro, *upscale, *hud, *vibration, *swap_face, *remember;
+ @end
+ 
+@@ -171,6 +174,29 @@
+     f.lang.enabled = !g_locked.lang;
+     f.lang.accessibilityLabel = text(ST_LANGUAGE);
+ 
++    f.sharpen = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    f.sharpen.autoenablesItems = NO;
++    {
++        const Ps4SettingsText names[4] = {ST_SHARPEN_OFF, ST_SHARPEN_LOW, ST_SHARPEN_MED, ST_SHARPEN_HIGH};
++        for (int i = 0; i < 4; i++) {
++            [f.sharpen addItemWithTitle:text(names[i])];
++            f.sharpen.lastItem.tag = i;
++            f.sharpen.lastItem.enabled = YES;
++        }
++    }
++    [f.sharpen selectItemWithTag:s->sharpen >= 0 && s->sharpen <= 3 ? s->sharpen : 0];
++    f.sharpen.enabled = !g_locked.sharpen;
++    f.sharpen.accessibilityLabel = text(ST_SHARPEN);
++    f.metal = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    f.metal.autoenablesItems = NO; // items without an action would be disabled
++    [f.metal addItemWithTitle:text(ST_RENDERER_M3)];
++    f.metal.lastItem.tag = 3;
++    [f.metal addItemWithTitle:text(ST_RENDERER_M4)];
++    f.metal.lastItem.tag = 4;
++    for (NSMenuItem *it in f.metal.itemArray) it.enabled = YES;
++    [f.metal selectItemWithTag:s->metal == 4 ? 4 : 3];
++    f.metal.enabled = !g_locked.metal;
++    f.metal.accessibilityLabel = text(ST_RENDERER);
+     f.pro = checkbox(ST_PRO, s->pro, g_locked.pro);
+     f.res = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+     // items without an action are disabled by menu validation unless the button stops validating them
+@@ -195,7 +221,8 @@
+     f.remember = checkbox(ST_REMEMBER, true, false);
+     NSStackView *stack = [NSStackView stackViewWithViews:@[
+         [NSTextField labelWithString:text(ST_LANGUAGE)], f.lang, [NSTextField labelWithString:text(ST_RESOLUTION)], f.res,
+-        f.pro, f.hud, f.vibration, f.swap_face, f.remember
++        [NSTextField labelWithString:text(ST_SHARPEN)], f.sharpen,
++        [NSTextField labelWithString:text(ST_RENDERER)], f.metal, f.pro, f.hud, f.vibration, f.swap_face, f.remember
+     ]];
+     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+     stack.alignment = NSLayoutAttributeLeading;
+@@ -222,6 +249,8 @@
+     if (!g_locked.lang) s->lang = (int)f.lang.selectedTag;
+     if (!g_locked.pro) s->pro = f.pro.state == NSControlStateValueOn;
+     if (!g_locked.upscale) s->upscale = (int)f.res.selectedTag;
++    if (!g_locked.metal) s->metal = (int)f.metal.selectedTag;
++    if (!g_locked.sharpen) s->sharpen = (int)f.sharpen.selectedTag;
+     if (!g_locked.hud) s->hud = f.hud.state == NSControlStateValueOn;
+     if (!g_locked.vibration) s->vibration = f.vibration.state == NSControlStateValueOn;
+     if (!g_locked.swap_face) s->swap_face = f.swap_face.state == NSControlStateValueOn;
+@@ -232,6 +261,8 @@
+     Ps4SettingsFile s = *stored;
+     if (g_locked.lang) s.lang = g_lang;
+     if (g_locked.pro) s.pro = g_pro;
++    if (g_locked.metal) s.metal = g_metal;
++    if (g_locked.sharpen) s.sharpen = atomic_load(&g_sharpen);
+     if (g_locked.upscale) s.upscale = atomic_load(&g_upscale);
+     if (g_locked.hud) s.hud = atomic_load(&g_hud);
+     if (g_locked.vibration) s.vibration = atomic_load(&g_vibration);
+@@ -270,6 +301,13 @@
+     g_locked.hud = env_set("MTL_HUD_ENABLED");
+     g_locked.vibration = env_set("PS4_VIBRATION");
+     g_locked.swap_face = env_set("PS4_SWAP_FACE");
++    g_locked.metal = env_set("PS4_GNM_METAL");
++    g_locked.sharpen = env_set("PS4_SHARPEN");
++    if (g_locked.sharpen) {
++        const int v = atoi(getenv("PS4_SHARPEN"));
++        atomic_store(&g_sharpen, v >= 0 && v <= 3 ? v : 0);
++    }
++    g_metal = g_locked.metal ? atoi(getenv("PS4_GNM_METAL")) : 0;
+     g_lang = env_lang;
+     g_pro = env_set("PS4_NEO_MODE") ? getenv("PS4_NEO_MODE")[0] == '1'
+                                     : g_locked.pro && strcmp(getenv("PS4_PRO"), "0") != 0;
+@@ -298,12 +336,16 @@
+     g_stored = s;
+     if (!g_locked.lang) g_lang = s.lang;
+     if (!g_locked.pro) g_pro = s.pro;
++    if (!g_locked.sharpen) atomic_store(&g_sharpen, s.sharpen >= 0 && s.sharpen <= 3 ? s.sharpen : 0);
++    if (!g_locked.metal) g_metal = s.metal == 4 ? 4 : s.metal == 3 ? 3 : 0;
+     if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale >= 0 && s.upscale <= 4 ? s.upscale : 0);
+     if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+     if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
+     if (!g_locked.swap_face) atomic_store(&g_swap_face, s.swap_face != 0);
+     g_settings_ready = true;
+     static const char *const kRes[8] = {"off (native)", "to the window size", "to 1440p", "to 4K", "to 1080p", "", "", ""};
++    fprintf(stderr, "[ps4-settings] sharpening %d (0 off .. 3 high)\n", atomic_load(&g_sharpen));
++    fprintf(stderr, "[ps4-settings] renderer %s\n", g_metal == 4 ? "Metal 4" : g_metal == 3 ? "Metal 3" : "default");
+     fprintf(stderr, "[ps4-settings] language %d, PS4 Pro mode %s, MetalFX upscaling %s, FPS HUD %s, vibration %s, swap A/B X/Y %s\n",
+             g_lang, g_pro ? "on" : "off", kRes[atomic_load(&g_upscale) & 7], atomic_load(&g_hud) ? "on" : "off",
+             atomic_load(&g_vibration) ? "on" : "off", atomic_load(&g_swap_face) ? "on" : "off");
+@@ -356,10 +398,12 @@
+         if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+         if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
+         if (!g_locked.swap_face) atomic_store(&g_swap_face, s.swap_face != 0);
++        if (!g_locked.sharpen) atomic_store(&g_sharpen, s.sharpen >= 0 && s.sharpen <= 3 ? s.sharpen : 0);
+         if (f.remember.state != NSControlStateValueOn) {
+-            // Only for this run: the language and Pro mode cannot change in it.
++            // Only for this run: the language, Pro mode and renderer cannot change in it.
+             s.lang = g_stored.lang;
+             s.pro = g_stored.pro;
++            s.metal = g_stored.metal;
+             g_stored = s;
+             closed();
+             return;
+@@ -372,7 +416,9 @@
+             return;
+         }
+         g_stored = s;
+-        if ((!g_locked.lang && s.lang != g_lang) || (!g_locked.pro && s.pro != g_pro)) {
++        const int metal_now = g_metal == 4 ? 4 : 3, metal_new = s.metal == 4 ? 4 : 3;
++        if ((!g_locked.lang && s.lang != g_lang) || (!g_locked.pro && s.pro != g_pro) ||
++            (!g_locked.metal && metal_new != metal_now)) {
+             ask_restart(window, closed);
+         } else {
+             closed();
+@@ -390,6 +436,16 @@
+     return g_pro;
+ }
+ 
++int ps4_host_setting_sharpen(void) {
++    ps4_host_settings_init();
++    return atomic_load(&g_sharpen);
++}
++
++int ps4_host_setting_metal(void) {
++    ps4_host_settings_init();
++    return g_metal;
++}
++
+ int ps4_host_setting_upscale(void) {
+     ps4_host_settings_init();
+     return atomic_load(&g_upscale);
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h
+@@ -27,6 +27,14 @@
+     ST_RESOLUTION, // NHL24/24mac resolution pull-down (English only)
+     ST_RES_NATIVE,
+     ST_RES_WINDOW,
++    ST_RENDERER, // NHL24/24mac renderer pull-down (English only)
++    ST_RENDERER_M3,
++    ST_RENDERER_M4,
++    ST_SHARPEN, // NHL24/24mac sharpening pull-down (English only)
++    ST_SHARPEN_OFF,
++    ST_SHARPEN_LOW,
++    ST_SHARPEN_MED,
++    ST_SHARPEN_HIGH,
+     ST_COUNT
+ } Ps4SettingsText;
+ 
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
+@@ -13,7 +13,9 @@
+     "Restart Now", "Later", "The settings could not be saved.", "The game could not be restarted.",
+     "Settings…", "Quit %@", "Close Window",
+     "Swap A/B and X/Y buttons (Xbox-style controllers)",
+-    "Resolution:", "1920×1080 (native)", "Window size (MetalFX)"};
++    "Resolution:", "1920×1080 (native)", "Window size (MetalFX)",
++    "Renderer (after a restart):", "Metal 3 (default)", "Metal 4 (experimental)",
++    "Sharpening:", "Off", "Low", "Medium", "High"};
+ 
+ static const char *const kJa[ST_COUNT] = {
+     "設定",
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+@@ -97,6 +97,7 @@
+ volatile int g_ps4_gnm_dump_request;
+ 
+ extern "C" void ps4_host_quit(int code) __attribute__((noreturn));
++extern "C" int ps4_host_setting_metal(void); // ps4_settings.m: the renderer chosen in the settings
+ extern "C" int32_t sceKernelIsNeoMode(void);
+ 
+ namespace ps4draw {
+@@ -10852,8 +10853,19 @@
+         StartGpuMemSampler(proc->mem_size);
+         {
+             const bool only_clears = getenv("PS4_GNM_MTL4_ONLY_CLEARS") && !strcmp(getenv("PS4_GNM_MTL4_ONLY_CLEARS"), "1");
+-            const GnmBackendChoice ch = ChooseBackend(getenv("PS4_GNM_METAL"), [S.dev supportsFamily:MTLGPUFamilyMetal4],
+-                                                      kMetal4BackendCaps, only_clears, DefaultPrefersMetal4());
++            // the renderer: PS4_GNM_METAL, else the settings window's choice (24mac). A settings choice
++            // of Metal 4 the GPU cannot run falls back to the default instead of failing to start.
++            const bool dev_m4 = [S.dev supportsFamily:MTLGPUFamilyMetal4];
++            const char* metal_env = getenv("PS4_GNM_METAL");
++            if (!metal_env || !*metal_env) {
++                const int m = ps4_host_setting_metal();
++                if (m == 4 && !dev_m4)
++                    fprintf(stderr, "[gnm-draw] settings: Metal 4 chosen, but this GPU does not support it: using Metal 3\n");
++                else if (m == 4) metal_env = "4";
++                else if (m == 3) metal_env = "3";
++            }
++            const GnmBackendChoice ch = ChooseBackend(metal_env, dev_m4, kMetal4BackendCaps, only_clears, DefaultPrefersMetal4());
++            fprintf(stderr, "[gnm-draw] renderer: %s (%s)\n", BackendName(ch.kind), ch.why.c_str());
+             if (!ch.ok) {
+                 fprintf(stderr, "[gnm-draw] FATAL: %s\n", ch.why.c_str());
+                 ps4_host_quit(2);
+--- a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
++++ b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
+@@ -801,7 +801,102 @@
+     if (!g_gamma_pso) fprintf(stderr, "[metal-screen] gamma pipeline: %s\n", err.localizedDescription.UTF8String);
+     return g_gamma_pso;
+ }
++
++// NHL24/24mac: sharpening of the presented frame (Settings > Sharpening, PS4_SHARPEN=0..3), the
++// robust contrast-adaptive sharpening (RCAS) pass of AMD FidelityFX Super Resolution 1 (MIT): each
++// pixel moves away from its 4 neighbours by a lobe limited so that it cannot ring past the local
++// min/max. Runs after the MetalFX upscale (as FSR 1 does after EASU), as a render pass into a
++// texture of the frame's own format, so everything after it (gamma, drawable blit, screenshots)
++// is unchanged.
++static id<MTLRenderPipelineState> g_sharpen_pso;
++static MTLPixelFormat g_sharpen_pso_fmt;
++static id<MTLTexture> g_sharpen_out;
+ 
++static id<MTLRenderPipelineState> sharpen_pipeline(MTLPixelFormat fmt) {
++    if (g_sharpen_pso && g_sharpen_pso_fmt == fmt) return g_sharpen_pso;
++    static id<MTLLibrary> lib;
++    if (!lib) {
++        static NSString *const src =
++            @"#include <metal_stdlib>\n"
++             "using namespace metal;\n"
++             "struct VOut { float4 pos [[position]]; };\n"
++             "vertex VOut rcas_vs(uint vid [[vertex_id]]) {\n"
++             "    float2 p = float2((vid << 1) & 2, vid & 2);\n"
++             "    VOut o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
++             "}\n"
++             "// sharp: FSR 1 RCAS sharpness, exp2(-stops) (1 = strongest)\n"
++             "fragment float4 rcas_fs(VOut in [[stage_in]], texture2d<float> t [[texture(0)]],\n"
++             "                        constant float& sharp [[buffer(0)]]) {\n"
++             "    const int2 mx = int2(t.get_width(), t.get_height()) - 1;\n"
++             "    const int2 c = int2(in.pos.xy);\n"
++             "    float4 e4 = t.read(uint2(c));\n"
++             "    float3 e = e4.rgb;\n"
++             "    float3 b = t.read(uint2(clamp(c + int2(0, -1), int2(0), mx))).rgb;\n"
++             "    float3 d = t.read(uint2(clamp(c + int2(-1, 0), int2(0), mx))).rgb;\n"
++             "    float3 f = t.read(uint2(clamp(c + int2(1, 0), int2(0), mx))).rgb;\n"
++             "    float3 h = t.read(uint2(clamp(c + int2(0, 1), int2(0), mx))).rgb;\n"
++             "    float3 mn4 = min(min(b, d), min(f, h));\n"
++             "    float3 mx4 = max(max(b, d), max(f, h));\n"
++             "    float3 hitMin = min(mn4, e) / (4.0 * max(mx4, 1e-4));\n"
++             "    float3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, -1e-4);\n"
++             "    float3 lobeRGB = max(-hitMin, hitMax);\n"
++             "    float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharp;\n"
++             "    float3 o = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
++             "    return float4(saturate(o), e4.a);\n"
++             "}\n";
++        NSError *err = nil;
++        lib = [g_device newLibraryWithSource:src options:nil error:&err];
++        if (!lib) {
++            fprintf(stderr, "[metal-screen] sharpening shader: %s\n", err.localizedDescription.UTF8String);
++            return nil;
++        }
++    }
++    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
++    d.vertexFunction = [lib newFunctionWithName:@"rcas_vs"];
++    d.fragmentFunction = [lib newFunctionWithName:@"rcas_fs"];
++    d.colorAttachments[0].pixelFormat = fmt;
++    NSError *err = nil;
++    g_sharpen_pso = [g_device newRenderPipelineStateWithDescriptor:d error:&err];
++    g_sharpen_pso_fmt = fmt;
++    if (!g_sharpen_pso) fprintf(stderr, "[metal-screen] sharpening pipeline: %s\n", err.localizedDescription.UTF8String);
++    return g_sharpen_pso;
++}
++
++// The sharpened copy of img, or img when sharpening is off or cannot run.
++static id<MTLTexture> sharpen_encode(id<MTLCommandBuffer> cb, id<MTLTexture> img) {
++    const int level = ps4_host_setting_sharpen();
++    if (level <= 0 || level > 3 || !img || !(img.usage & MTLTextureUsageShaderRead)) return img;
++    id<MTLRenderPipelineState> pso = sharpen_pipeline(img.pixelFormat);
++    if (!pso) return img;
++    if (!g_sharpen_out || g_sharpen_out.width != img.width || g_sharpen_out.height != img.height ||
++        g_sharpen_out.pixelFormat != img.pixelFormat) {
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:img.pixelFormat
++                                                                                      width:img.width
++                                                                                     height:img.height
++                                                                                  mipmapped:NO];
++        td.storageMode = MTLStorageModePrivate;
++        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++        g_sharpen_out = [g_device newTextureWithDescriptor:td];
++        if (!g_sharpen_out) return img;
++        fprintf(stderr, "[metal-screen] sharpening (RCAS) %lux%lu, level %d\n", (unsigned long)img.width,
++                (unsigned long)img.height, level);
++    }
++    // FSR 1 sharpness in stops (0 = strongest): low 1.5, medium 0.75, high 0.2 (FSR's usual default)
++    static const float kStops[4] = {0.f, 1.5f, 0.75f, 0.2f};
++    const float sharp = exp2f(-kStops[level]);
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = g_sharpen_out;
++    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++    [enc setRenderPipelineState:pso];
++    [enc setFragmentBytes:&sharp length:sizeof(sharp) atIndex:0];
++    [enc setFragmentTexture:img atIndex:0];
++    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [enc endEncoding];
++    return g_sharpen_out;
++}
++
+ static bool is_srgb_format(MTLPixelFormat f) {
+     return f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm_sRGB;
+ }
+@@ -951,7 +1046,7 @@
+     @autoreleasepool {
+         NSUInteger dw = src.width, dh = src.height;
+         id<MTLTexture> up = upscale_encode(cb, src, &dw, &dh);
+-        id<MTLTexture> img = up ? up : src;
++        id<MTLTexture> img = sharpen_encode(cb, up ? up : src);
+         if ((int)dw != g_width || (int)dh != g_height) {
+             g_width = (int)dw;
+             g_height = (int)dh;

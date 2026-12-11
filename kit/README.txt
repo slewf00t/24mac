@@ -7,6 +7,8 @@ No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
 
+New in 26.12.10 r3: a Sharpening setting (Off/Low/Medium/High, Cmd+, while playing) for a crisper
+picture, and a Renderer setting to try Metal 4 (experimental; Metal 3 stays the default).
 New in 26.12.10 r2: the ice is no longer dark before the opening faceoff with PS4 Pro mode off;
 a Resolution menu in the settings (Cmd+, while playing): 1080p, 1440p, 4K or the window size.
 New in 26.12.10 r1: players in Edit Player and other roster screens are textured (they
