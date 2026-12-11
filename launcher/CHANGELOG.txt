@@ -1,3 +1,11 @@
+24mac 26.12.10 r1 (2026-12-10)
+Fixed
+- Players in Edit Player (and other roster and menu screens) showed
+  as a flat lavender shape with no textures. 13 graphics shaders
+  failed to load there; all 13 load now, and players are textured.
+Includes engine changes: 24mac rebuilds the game after the update
+(about a minute).
+
 24mac 0.2.7 (2026-12-07)
 Fixed
 - Eight graphics shaders the game uses failed to load, so the game

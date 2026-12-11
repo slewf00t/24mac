@@ -177,6 +177,13 @@ enum Updates {
         guard let s = source else { return false }
         return url.absoluteString.hasPrefix("https://github.com/\(s)/releases/download/")
     }
+    /// How a version is shown: releases are named by date, "YY.MM.DD rN" (VERSION and latest.json
+    /// hold "YY.MM.DD.N", so every launcher, old ones included, compares them as numbers).
+    static func shown(_ v: String) -> String {
+        let p = v.split(separator: ".")
+        guard p.count == 4, p.allSatisfy({ Int($0) != nil }) else { return v }
+        return "\(p[0]).\(p[1]).\(p[2]) r\(p[3])"
+    }
     static func isNewer(_ a: String, than b: String) -> Bool {
         let x = a.split(separator: ".").map { Int($0) ?? 0 }, y = b.split(separator: ".").map { Int($0) ?? 0 }
         for i in 0..<max(x.count, y.count) {
@@ -837,7 +844,7 @@ final class Model: ObservableObject {
                 if Updates.isNewer(info.version, than: Kit.version) {
                     update = info
                 } else if manual {
-                    alert("24mac is up to date.", "You have the newest version, \(Kit.version).")
+                    alert("24mac is up to date.", "You have the newest version, \(Updates.shown(Kit.version)).")
                 }
             } catch {
                 if manual { alert("Couldn't check for updates.", error.localizedDescription) }
@@ -860,7 +867,7 @@ final class Model: ObservableObject {
             return
         }
         failedUpdate = false
-        updateStatus = "Downloading 24mac \(info.version)…"
+        updateStatus = "Downloading 24mac \(Updates.shown(info.version))…"
         updateProgress = 0
         screen = .updating
         let dest = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("24mac-update-\(info.version).zip")
@@ -876,7 +883,7 @@ final class Model: ObservableObject {
                     failUpdate("The download is damaged (its checksum doesn't match), so it was not installed. Try again later.")
                     return
                 }
-                updateStatus = "Installing 24mac \(info.version)…"
+                updateStatus = "Installing 24mac \(Updates.shown(info.version))…"
                 try await Task.detached { try Updates.install(zip: file, version: info.version) }.value
                 try? FileManager.default.removeItem(at: file)
                 updateStatus = "Restarting 24mac…"
@@ -1024,7 +1031,7 @@ struct Header: View {
                 .resizable().frame(width: 64, height: 64)
             VStack(alignment: .leading, spacing: 2) {
                 Text("24mac").font(.system(size: 26, weight: .bold))
-                Text("NHL 24 on your Mac" + (Kit.version.isEmpty ? "" : "  ·  v\(Kit.version)"))
+                Text("NHL 24 on your Mac" + (Kit.version.isEmpty ? "" : "  ·  v\(Updates.shown(Kit.version))"))
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -1039,21 +1046,27 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 18) {
             Header()
             Divider()
-            Group {
-                switch m.screen {
-                case .brokenKit: BrokenKitView()
-                case .welcome: WelcomeView()
-                case .settingUp: SetupProgressView()
-                case .failed: FailedView()
-                case .ready: ReadyView()
-                case .gameMissing(let path): GameMissingView(path: path)
-                case .updating: UpdatingView()
+            // scrolls instead of cutting text off when it wraps to more lines (small screens, larger text)
+            ScrollView {
+                Group {
+                    switch m.screen {
+                    case .brokenKit: BrokenKitView()
+                    case .welcome: WelcomeView()
+                    case .settingUp: SetupProgressView()
+                    case .failed: FailedView()
+                    case .ready: ReadyView()
+                    case .gameMissing(let path): GameMissingView(path: path)
+                    case .updating: UpdatingView()
+                    }
                 }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 12)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .padding(24)
-        .frame(width: 600, height: showsBanner ? 560 : 470)
+        .padding(32)
+        .frame(width: 680, height: showsBanner ? 660 : 580)
     }
 
     var showsBanner: Bool { m.update != nil && (m.screen == .ready || m.screen == .welcome) }
@@ -1068,9 +1081,9 @@ struct UpdateBanner: View {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "arrow.down.circle.fill").font(.title2).foregroundStyle(.blue)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Update available: 24mac \(u.version)").font(.headline)
+                    Text("Update available: 24mac \(Updates.shown(u.version))").font(.headline)
                     if let n = u.notes, !n.isEmpty {
-                        Text(n).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+                        Text(n).font(.callout).foregroundStyle(.secondary).lineLimit(6)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Text(!Kit.isBuilt ? "Your game folder and saves are kept."
@@ -1082,7 +1095,7 @@ struct UpdateBanner: View {
                 Button("Update Now") { m.installUpdate() }
                     .disabled(m.gameRunning || m.setupRunning)
             }
-            .padding(10)
+            .padding(14)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color.blue.opacity(0.12)))
         }
     }
@@ -1284,7 +1297,7 @@ struct ReadyView: View {
             UpdateBanner()
             if m.justFinished {
                 VStack(spacing: 4) {
-                    Label(m.updatedTo.map { "Updated to 24mac \($0)!" } ?? "Setup is done! NHL 24 is ready.",
+                    Label(m.updatedTo.map { "Updated to 24mac \(Updates.shown($0))!" } ?? "Setup is done! NHL 24 is ready.",
                           systemImage: "checkmark.circle.fill")
                         .font(.title3.bold()).foregroundStyle(.green)
                     Text(m.updatedTo != nil ? "Click Play below to start." :
@@ -1392,15 +1405,17 @@ struct PlayIntroView: View {
                       systemImage: "speedometer")
             }
             .fixedSize(horizontal: false, vertical: true)
-            Spacer()
+            Spacer(minLength: 16)
             HStack {
                 Button("Cancel") { m.showPlayIntro = false }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("OK, Let's Play") { m.playAfterIntro() }.keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
-        .frame(width: 520, height: 360)
+        .padding(28)
+        .frame(width: 600)
+        .frame(minHeight: 420)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -1420,7 +1435,7 @@ struct ChangelogView: View {
                 Label("Changelog", systemImage: "list.bullet.rectangle").font(.title3.bold())
                 Spacer()
                 let v = Kit.version
-                if !v.isEmpty { Text("You have 24mac \(v)").foregroundStyle(.secondary) }
+                if !v.isEmpty { Text("You have 24mac \(Updates.shown(v))").foregroundStyle(.secondary) }
             }
             ScrollView {
                 Text(Self.text)
@@ -1436,8 +1451,8 @@ struct ChangelogView: View {
                 Button("Close") { m.showChangelog = false }.keyboardShortcut(.defaultAction)
             }
         }
-        .padding(16)
-        .frame(width: 560, height: 440)
+        .padding(24)
+        .frame(width: 640, height: 520)
     }
 }
 

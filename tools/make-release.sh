@@ -3,6 +3,7 @@
 # 24mac.app reads to find updates. Both files go on a GitHub release tagged v<VERSION>.
 #
 # Usage: ./make-release.sh <VERSION> "<what's new, one or two sentences>" [owner/repo]
+#   VERSION: by date, e.g. "26.12.10 r1" (the second release that day: r2); old style 0.2.7 still works.
 #   owner/repo: the GitHub project (default: the kit's UPDATE_SOURCE file).
 #   RELEASE_BASE=http://127.0.0.1:8765/ ./make-release.sh ...  makes a release for a local test server.
 # Output: kit/releases/v<VERSION>/24mac-v<VERSION>.zip and latest.json
@@ -10,6 +11,13 @@ set -euo pipefail
 KIT="${KIT_DIR:-/Volumes/DOCK_NVME/24mac-v0.1}"   # KIT_DIR=<copy> for test releases
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VER="${1:?usage: make-release.sh VERSION \"notes\" [owner/repo]}"
+# releases are named by date: "26.12.10 r1" (or 26.12.10-r1); the second one that day is r2.
+# VERSION and latest.json hold 26.12.10.1 so launchers compare it as numbers; tag and zip use 26.12.10-r1.
+if [[ "$VER" =~ ^([0-9]+\.[0-9]+\.[0-9]+)[\ -]?r([0-9]+)$ ]]; then
+  VER="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+fi
+NAME="$VER"
+if [[ "$VER" =~ ^([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]+)$ ]]; then NAME="${BASH_REMATCH[1]}-r${BASH_REMATCH[2]}"; fi
 NOTES="${2:?usage: make-release.sh VERSION \"notes\" [owner/repo]}"
 REPO="${3:-$(cat "$KIT/UPDATE_SOURCE" 2>/dev/null || true)}"
 [[ "$VER" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "VERSION must look like 0.2 or 1.0.1"; exit 1; }
@@ -19,9 +27,9 @@ fi
 SIGN="$HERE/signing/24mac-sign"; KEY="$HERE/signing/update-signing-key.private"
 [ -x "$SIGN" ] && [ -f "$KEY" ] || { echo "STOP: the signing key is missing ($KEY). Restore it from your backup."; exit 1; }
 grep -q "$(cat "$HERE/signing/update-signing-key.public")" "$HERE/app-src/main.swift" || { echo "STOP: main.swift has a different public key"; exit 1; }
-ZIP="24mac-v$VER.zip"
-OUT="$HERE/releases/v$VER"
-URL="${RELEASE_BASE:-https://github.com/$REPO/releases/download/v$VER/}"
+ZIP="24mac-v$NAME.zip"
+OUT="$HERE/releases/v$NAME"
+URL="${RELEASE_BASE:-https://github.com/$REPO/releases/download/v$NAME/}"
 [[ "$URL" == */ ]] || URL="$URL/"
 URL="$URL$ZIP"
 
@@ -59,4 +67,4 @@ PY
 echo "engine $ENGINE"
 echo "made $OUT/$ZIP ($((SIZE / 1048576)) MB) and $OUT/latest.json"
 echo "download URL inside latest.json: $URL"
-[ -n "${RELEASE_BASE:-}" ] || echo "Upload both files to a new GitHub release with the tag v$VER on $REPO (see GITHUB-RELEASE-STEPS.txt)."
+[ -n "${RELEASE_BASE:-}" ] || echo "Upload both files to a new GitHub release with the tag v$NAME on $REPO (see GITHUB-RELEASE-STEPS.txt)."

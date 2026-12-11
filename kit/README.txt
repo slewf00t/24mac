@@ -7,6 +7,8 @@ No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
 
+New in 26.12.10 r1: players in Edit Player and other roster screens are textured (they
+were a flat lavender shape); 13 graphics shaders there load now. Releases are now named by date.
 New in 0.2.7: eight graphics shaders that failed to load (so the game skipped what they draw) load now.
 
 New in 0.2.6: a setting to swap A/B and X/Y for Xbox-style controllers (Cmd+, in the game); saves and

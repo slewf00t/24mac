@@ -4954,3 +4954,713 @@ index fb0df2c..3abd4ce 100644
          auto* b = static_cast<uint8_t*>(dst);
          for (uint64_t i = 0; i < size; i++) {
              const uint64_t a = addr + i;
+diff --git a/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp b/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
+--- a/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
++++ b/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
+@@ -906,7 +906,17 @@
+ 
+             Pools pools;
+             RuntimeInfo rt = sh->runtime;
+-            const auto program = TranslateProgram(code, pools, sh->info, rt, sh->profile);
++            // jump tables (S_SETPC_B64) are read from the program or the guest memory after it
++            const auto read_code = [&](u32 off, void* dst, u32 n) -> bool {
++                if (u64(off) + n <= code.size() * 4) {
++                    std::memcpy(dst, reinterpret_cast<const u8*>(code.data()) + off, n);
++                    return true;
++                }
++                return desc->read_guest &&
++                       desc->read_guest(desc->read_ctx, desc->code_addr + off, dst, n);
++            };
++            const auto program =
++                TranslateProgram(code, pools, sh->info, rt, sh->profile, read_code);
+             if (pool && LostTable(*pool, sh->info.image_tables)) {
+                 continue; // the draw needs the room for its own entries
+             }
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/control_flow_graph.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/control_flow_graph.cpp
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/control_flow_graph.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/control_flow_graph.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <magic_enum/magic_enum.hpp>
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+ #include "shader_recompiler/frontend/control_flow_graph.h"
+@@ -101,16 +102,241 @@
+     return result_pc & ~0x3u;
+ }
+ 
++namespace {
++
++// The value of a constant operand (inline integer or literal).
++std::optional<u32> ConstOperand(const InstOperand& op) {
++    switch (op.field) {
++    case OperandField::ConstZero:
++        return 0u;
++    case OperandField::SignedConstIntPos:
++        return op.code - SignedConstIntPosMin + 1;
++    case OperandField::LiteralConst:
++        return op.code;
++    default:
++        return std::nullopt;
++    }
++}
++
++bool IsSgpr(const InstOperand& op, u32 reg) {
++    return op.field == OperandField::ScalarGPR && op.code == reg;
++}
++
++// Whether `inst` writes SGPR `reg` (also as the high half of a 64-bit or multi-dword destination).
++bool WritesSgpr(const GcnInst& inst, u32 reg) {
++    for (u32 d = 0; d < inst.dst_count; ++d) {
++        const InstOperand& op = inst.dst[d];
++        if (op.field != OperandField::ScalarGPR) {
++            continue;
++        }
++        u32 width = 1;
++        if (inst.category == InstCategory::ScalarMemory) {
++            width = std::max<u32>(inst.control.smrd.count, 1u);
++        } else if (inst.opcode == Opcode::S_GETPC_B64 ||
++                   magic_enum::enum_name(inst.opcode).ends_with("_B64")) {
++            width = 2;
++        }
++        if (reg >= op.code && reg < op.code + width) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// The last instruction before index `from` that writes SGPR `reg`, searching at most `limit` back.
++std::optional<u32> LastWriter(std::span<const GcnInst> list, u32 from, u32 reg, u32 limit = 64) {
++    for (u32 n = 0; n < limit && from > 0; ++n) {
++        --from;
++        if (WritesSgpr(list[from], reg)) {
++            return from;
++        }
++        if (list[from].IsUnconditionalBranch() || list[from].opcode == Opcode::S_ENDPGM) {
++            return std::nullopt;
++        }
++    }
++    return std::nullopt;
++}
++
++} // namespace
++
++// A jump table, as NHL 24's (Frostbite) pixel shaders switch on a uniform index:
++//     s_getpc_b64   s[T:T+1]
++//     s_add_u32     sT, <literal>, sT          ; table = pc after that getpc + literal
++//     s_addc_u32    sT+1, 0, sT+1
++//     ...           sO = min(index, K) << 3     (s_min_u32 + s_lshl_b32 by 3), optionally
++//                   + a constant (s_add_u32 sO, sO, c: a table that starts c bytes in)
++//     s_load_dwordx2 s[B:B+1], s[T:T+1], sO    ; 64-bit offset from the table
++//     s_getpc_b64   s[A:A+1]
++//     s_add_u32     sA, sA, sB
++//     s_addc_u32    sA+1, sA+1, sB+1
++//     s_setpc_b64   s[A:A+1]                   ; target = pc after that getpc + offset
++// The table lives in the shader's memory, usually right after the program. Its entries are read
++// here so each one becomes a case; the translation compares sO (the slot offset) with them and
++// does not translate the load (its base is a code address, not constant memory).
++static std::optional<CFG::JumpTable> ResolveSetPcJumpTable(std::span<const GcnInst> list,
++                                                           u32 setpc_index,
++                                                           std::span<const u32> pc_map,
++                                                           const CFG::CodeReader& read_code) {
++    if (!read_code || setpc_index < 4) {
++        return std::nullopt;
++    }
++    const GcnInst& setpc = list[setpc_index];
++    const GcnInst& getpc = list[setpc_index - 3];
++    const GcnInst& add = list[setpc_index - 2];
++    const GcnInst& addc = list[setpc_index - 1];
++    if (setpc.src[0].field != OperandField::ScalarGPR || getpc.opcode != Opcode::S_GETPC_B64 ||
++        add.opcode != Opcode::S_ADD_U32 || addc.opcode != Opcode::S_ADDC_U32) {
++        return std::nullopt;
++    }
++    const u32 a = setpc.src[0].code;
++    if (!IsSgpr(getpc.dst[0], a) || !IsSgpr(add.dst[0], a) || !IsSgpr(addc.dst[0], a + 1)) {
++        return std::nullopt;
++    }
++    // sA = sA + sB, sA+1 = sA+1 + sB+1 (either operand order)
++    u32 b;
++    if (IsSgpr(add.src[0], a) && add.src[1].field == OperandField::ScalarGPR) {
++        b = add.src[1].code;
++    } else if (IsSgpr(add.src[1], a) && add.src[0].field == OperandField::ScalarGPR) {
++        b = add.src[0].code;
++    } else {
++        return std::nullopt;
++    }
++    if (!((IsSgpr(addc.src[0], a + 1) && IsSgpr(addc.src[1], b + 1)) ||
++          (IsSgpr(addc.src[1], a + 1) && IsSgpr(addc.src[0], b + 1)))) {
++        return std::nullopt;
++    }
++    const u32 base_pc = pc_map[setpc_index - 3] + getpc.length;
++
++    // the load of s[B:B+1] from the table
++    const auto load_index = LastWriter(list, setpc_index - 3, b);
++    if (!load_index || LastWriter(list, setpc_index - 3, b + 1) != load_index) {
++        return std::nullopt;
++    }
++    const GcnInst& load = list[*load_index];
++    if (load.opcode != Opcode::S_LOAD_DWORDX2 || !IsSgpr(load.dst[0], b)) {
++        return std::nullopt;
++    }
++    const u32 t = load.src[0].code * 2;
++    const auto& smrd = load.control.smrd;
++
++    // the table address: getpc s[T:T+1]; s_add_u32 sT, lit, sT; s_addc_u32 sT+1, 0, sT+1
++    const auto add_t = LastWriter(list, *load_index, t);
++    const auto addc_t = LastWriter(list, *load_index, t + 1);
++    if (!add_t || !addc_t) {
++        return std::nullopt;
++    }
++    const GcnInst& tadd = list[*add_t];
++    const GcnInst& taddc = list[*addc_t];
++    if (tadd.opcode != Opcode::S_ADD_U32 || taddc.opcode != Opcode::S_ADDC_U32) {
++        return std::nullopt;
++    }
++    std::optional<u32> table_lit;
++    if (IsSgpr(tadd.src[1], t)) {
++        table_lit = ConstOperand(tadd.src[0]);
++    } else if (IsSgpr(tadd.src[0], t)) {
++        table_lit = ConstOperand(tadd.src[1]);
++    }
++    const bool addc_ok = (IsSgpr(taddc.src[1], t + 1) && ConstOperand(taddc.src[0]) == 0u) ||
++                         (IsSgpr(taddc.src[0], t + 1) && ConstOperand(taddc.src[1]) == 0u);
++    if (!table_lit || !addc_ok) {
++        return std::nullopt;
++    }
++    const auto getpc_t = LastWriter(list, std::min(*add_t, *addc_t), t);
++    if (!getpc_t || list[*getpc_t].opcode != Opcode::S_GETPC_B64 ||
++        !IsSgpr(list[*getpc_t].dst[0], t) ||
++        LastWriter(list, std::min(*add_t, *addc_t), t + 1) != getpc_t) {
++        return std::nullopt;
++    }
++    u32 table_off = pc_map[*getpc_t] + list[*getpc_t].length + *table_lit;
++
++    // the entries: a constant offset is one entry; an SGPR offset min(i, K) << 3 is K + 1
++    u32 count = 0;
++    u32 slot_sgpr = 0;
++    u32 slot_bias = 0; // s_add_u32 sO, sO, <const> after the shift: the table starts further in
++    if (smrd.imm) {
++        table_off += smrd.offset * 4;
++        count = 1;
++    } else if (smrd.offset == 0xFF) { // SQ_SRC_LITERAL
++        return std::nullopt;
++    } else {
++        const u32 o = smrd.offset;
++        const auto o_def = LastWriter(list, *load_index, o);
++        auto shl = o_def;
++        if (o_def && list[*o_def].opcode == Opcode::S_ADD_U32 && IsSgpr(list[*o_def].dst[0], o)) {
++            const GcnInst& bias_add = list[*o_def];
++            std::optional<u32> bias;
++            if (IsSgpr(bias_add.src[0], o)) {
++                bias = ConstOperand(bias_add.src[1]);
++            } else if (IsSgpr(bias_add.src[1], o)) {
++                bias = ConstOperand(bias_add.src[0]);
++            }
++            if (!bias || (*bias & 7) != 0) {
++                return std::nullopt;
++            }
++            slot_bias = *bias;
++            shl = LastWriter(list, *o_def, o);
++        }
++        if (shl && list[*shl].opcode == Opcode::S_LSHL_B32 && IsSgpr(list[*shl].dst[0], o) &&
++            list[*shl].src[0].field == OperandField::ScalarGPR &&
++            ConstOperand(list[*shl].src[1]) == 3u) {
++            const u32 idx = list[*shl].src[0].code;
++            const auto mn = LastWriter(list, *shl, idx);
++            if (mn && list[*mn].opcode == Opcode::S_MIN_U32 && IsSgpr(list[*mn].dst[0], idx)) {
++                auto k = ConstOperand(list[*mn].src[1]);
++                if (!k) {
++                    k = ConstOperand(list[*mn].src[0]);
++                }
++                // sO must still hold the slot offset at the S_SETPC_B64
++                if (k && *k < 256 && LastWriter(list, setpc_index, o) == o_def) {
++                    count = *k + 1;
++                    slot_sgpr = o;
++                }
++            }
++        }
++        if (count == 0) {
++            return std::nullopt;
++        }
++    }
++
++    table_off += slot_bias;
++    std::vector<u64> entries(count);
++    if (!read_code(table_off, entries.data(), count * 8)) {
++        LOG_WARNING(Render_Recompiler, "jump table at {:#x} ({} entries) not readable", table_off,
++                    count);
++        return std::nullopt;
++    }
++    const u32 code_end = pc_map.back();
++    CFG::JumpTable table{.sgpr = slot_sgpr, .load_pc = pc_map[*load_index]};
++    for (u32 slot = 0; slot < count; ++slot) {
++        const u64 e = entries[slot];
++        const u32 target = static_cast<u32>(base_pc + e) & ~0x3u;
++        if (target >= code_end || !std::ranges::binary_search(pc_map, target)) {
++            LOG_WARNING(Render_Recompiler, "jump table at {:#x}: entry {:#x} is not an instruction",
++                        table_off, e);
++            return std::nullopt;
++        }
++        table.cases.emplace_back(slot_bias + slot * 8, target);
++    }
++    // the clamp makes the last slot the default: drop the slots before it that go to the same pc
++    while (table.cases.size() > 1 &&
++           table.cases[table.cases.size() - 2].second == table.cases.back().second) {
++        table.cases.erase(table.cases.end() - 2);
++    }
++    return table;
++}
++
+ static constexpr size_t LabelReserveSize = 32;
+ 
+-CFG::CFG(Common::ObjectPool<Block>& block_pool_, std::span<const GcnInst> inst_list_)
+-    : block_pool{block_pool_}, inst_list{inst_list_} {
++CFG::CFG(Common::ObjectPool<Block>& block_pool_, std::span<const GcnInst> inst_list_,
++         CodeReader read_code_)
++    : block_pool{block_pool_}, inst_list{inst_list_}, read_code{std::move(read_code_)} {
+     index_to_pc.resize(inst_list.size() + 1);
+     labels.reserve(LabelReserveSize);
+     EmitLabels();
+     EmitBlocks();
+     LinkBlocks();
+     SplitDivergenceScopes();
++    LowerJumpTables();
+     RemoveUnreachableBlocks();
+ }
+ 
+@@ -119,6 +345,14 @@
+     u32 pc = 0;
+     AddLabel(pc);
+ 
++    // All instruction addresses first: a jump table's targets usually follow its S_SETPC_B64.
++    for (u32 i = 0; i < inst_list.size(); i++) {
++        index_to_pc[i] = pc;
++        pc += inst_list[i].length;
++    }
++    index_to_pc[inst_list.size()] = pc;
++    pc = 0;
++
+     // Iterate instruction list and add labels to branch targets.
+     for (u32 i = 0; i < inst_list.size(); i++) {
+         index_to_pc[i] = pc;
+@@ -128,6 +362,13 @@
+             if (inst.opcode == Opcode::S_SETPC_B64) {
+                 if (auto t = ResolveSetPcTarget(inst_list, i, index_to_pc)) {
+                     target = *t;
++                } else if (auto table =
++                               ResolveSetPcJumpTable(inst_list, i, index_to_pc, read_code)) {
++                    for (const auto& [value, case_pc] : table->cases) {
++                        AddLabel(case_pc);
++                    }
++                    target = table->cases.front().second;
++                    jump_tables.emplace(i, std::move(*table));
+                 } else {
+                     ASSERT_MSG(
+                         false,
+@@ -333,6 +574,12 @@
+         // Note: Block end address is one instruction after end_inst.
+         const u32 branch_pc = block.end - end_inst.length;
+         u32 target_pc = 0;
++        if (end_inst.opcode == Opcode::S_SETPC_B64 && jump_tables.contains(block.end_index)) {
++            // linked by LowerJumpTables, after SplitDivergenceScopes
++            block.end_class = EndClass::Branch;
++            block.cond = IR::Condition::True;
++            continue;
++        }
+         if (end_inst.opcode == Opcode::S_SETPC_B64) {
+             auto tgt = ResolveSetPcTarget(inst_list, block.end_index, index_to_pc);
+             ASSERT_MSG(tgt,
+@@ -370,7 +617,107 @@
+     }
+ }
+ 
++void CFG::LowerJumpTables() {
++    std::vector<Block*> pending;
++    for (Block& block : blocks) {
++        if (block.end_inst.opcode == Opcode::S_SETPC_B64 && !block.branch_true &&
++            jump_tables.contains(block.end_index)) {
++            pending.push_back(&block);
++        }
++    }
++    for (Block* block : pending) {
++        LowerJumpTable(*block, jump_tables.at(block->end_index));
++    }
++}
++
++// A jump table becomes a chain of two-way branches: the block ending in S_SETPC_B64 tests the
++// first case, each added (empty) block the next one, and the last added block's false edge goes
++// to the last case. The added blocks hold no instructions (begin_index = end_index + 1). They must
++// come right after the jump's block in the block order (the structurizer works in that order; at
++// the end of the program it builds an if without a body), so their begin keys are the unused
++// values just below the jump block's end: the block spans at least getpc, add, addc and setpc
++// (16 bytes), and runs after SplitDivergenceScopes, which adds blocks at instruction addresses.
++void CFG::LowerJumpTable(Block& block, const JumpTable& table) {
++    const auto get_block = [this](u32 address) {
++        auto it = blocks.find(address, Compare{});
++        ASSERT_MSG(it != blocks.cend() && it->begin == address);
++        return &*it;
++    };
++    const size_t n = table.cases.size();
++    if (n == 1) {
++        Block* target = get_block(table.cases[0].second);
++        target->num_predecessors++;
++        block.end_class = EndClass::Branch;
++        block.cond = IR::Condition::True;
++        block.branch_true = target;
++        block.branch_false = nullptr;
++        return;
++    }
++    // n - 1 two-way blocks: case c is taken on its compare; the last one's false edge is the last
++    // case (the default). No block ends in an unconditional jump to the next block in the order:
++    // the structurizer never links two adjacent blocks without a branch between them.
++    Block* link = &block;
++    for (size_t c = 0; c + 1 < n; ++c) {
++        Block* target = get_block(table.cases[c].second);
++        target->num_predecessors++;
++        link->end_class = EndClass::Branch;
++        link->cond = IR::Condition::Switch;
++        link->switch_sgpr = static_cast<s32>(table.sgpr);
++        link->switch_value = table.cases[c].first;
++        link->branch_true = target;
++        if (c + 2 == n) {
++            Block* last = get_block(table.cases[n - 1].second);
++            last->num_predecessors++;
++            link->branch_false = last;
++            break;
++        }
++        Block* next = block_pool.Create();
++        const u32 key = block.end - static_cast<u32>(n - 2) + static_cast<u32>(c);
++        ASSERT_MSG(key > block.begin, "jump table with {} cases in a {}-byte block", n,
++                   block.end - block.begin);
++        next->begin = key;
++        next->end = key;
++        next->begin_index = block.end_index + 1;
++        next->end_index = block.end_index;
++        next->end_inst = block.end_inst;
++        next->num_predecessors = 1;
++        const bool inserted = blocks.insert(*next).second;
++        ASSERT_MSG(inserted, "jump table block key {:#x} is taken", next->begin);
++        link->branch_false = next;
++        link = next;
++    }
++}
++
+ void CFG::RemoveUnreachableBlocks() {
++    // PS4Recomp: reachable from the entry, not just "has a predecessor": a block reached only
++    // from removed blocks (code after a jump table's S_SETPC_B64 that no slot selects, and what
++    // only it branches to) would otherwise stay, and its successors would have a predecessor
++    // outside the post order (ComputeDominators crashes on it).
++    if (blocks.empty()) {
++        return;
++    }
++    std::vector<Block*> stack{&*blocks.begin()};
++    std::vector<const Block*> reached;
++    while (!stack.empty()) {
++        Block* b = stack.back();
++        stack.pop_back();
++        if (std::ranges::find(reached, b) != reached.end()) {
++            continue;
++        }
++        reached.push_back(b);
++        if (b->end_class == EndClass::Branch) {
++            for (Block* s : {b->branch_true, b->branch_false}) {
++                if (s) {
++                    stack.push_back(s);
++                }
++            }
++        }
++    }
++    for (Block& b : blocks) {
++        if (std::ranges::find(reached, &b) == reached.end()) {
++            b.num_predecessors = 0;
++        }
++    }
+     for (auto it = std::next(blocks.begin()); it != blocks.end();) {
+         if (it->num_predecessors == 0) {
+             LOG_WARNING(Render_Recompiler, "Removing unreachable block begin={:#x}", it->begin);
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/control_flow_graph.h b/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/control_flow_graph.h
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/control_flow_graph.h
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/control_flow_graph.h
+@@ -4,7 +4,10 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <functional>
++#include <map>
+ #include <span>
++#include <vector>
+ #include <string>
+ #include <boost/container/small_vector.hpp>
+ #include <boost/intrusive/set.hpp>
+@@ -49,6 +52,9 @@
+     Block* branch_false{};
+     IR::Block* ir_block{};
+     bool is_dummy{};
++    // cond == Switch: branch_true is taken when SGPR switch_sgpr equals switch_value.
++    s32 switch_sgpr{-1};
++    u32 switch_value{};
+ };
+ 
+ class CFG {
+@@ -57,8 +63,31 @@
+     using iterator = BlockList::iterator;
+ 
+ public:
+-    explicit CFG(Common::ObjectPool<Block>& block_pool, std::span<const GcnInst> inst_list);
++    /// Reads bytes of the shader's memory at a byte offset from the program start, also past the
++    /// end of the program (jump tables are stored there). May be empty.
++    using CodeReader = std::function<bool(u32 offset, void* dst, u32 size)>;
+ 
++    explicit CFG(Common::ObjectPool<Block>& block_pool, std::span<const GcnInst> inst_list,
++                 CodeReader read_code = {});
++
++    /// A resolved S_SETPC_B64 jump table: SGPR `sgpr` holds the byte offset of the table slot
++    /// (min(index, K) << 3). Cases are (slot offset, target pc); the last one is also taken for
++    /// any other value. The S_LOAD_DWORDX2 that read the slot (at pc `load_pc`) is not translated.
++    struct JumpTable {
++        u32 sgpr;
++        u32 load_pc;
++        std::vector<std::pair<u32, u32>> cases;
++    };
++
++    /// The pcs of the jump-table loads the translation skips (see JumpTable).
++    [[nodiscard]] std::vector<u32> SkippedLoads() const {
++        std::vector<u32> pcs;
++        for (const auto& [index, table] : jump_tables) {
++            pcs.push_back(table.load_pc);
++        }
++        return pcs;
++    }
++
+     [[nodiscard]] iterator begin() {
+         return blocks.begin();
+     }
+@@ -74,6 +103,8 @@
+     void LinkBlocks();
+     void SplitDivergenceScopes();
+     void RemoveUnreachableBlocks();
++    void LowerJumpTables();
++    void LowerJumpTable(Block& block, const JumpTable& table);
+ 
+     void AddLabel(Label address) {
+         const auto it = std::ranges::find(labels, address);
+@@ -96,6 +127,8 @@
+     std::span<const GcnInst> inst_list;
+     std::vector<u32> index_to_pc;
+     boost::container::small_vector<Label, 16> labels;
++    CodeReader read_code;
++    std::map<u32, JumpTable> jump_tables; ///< by the index of their S_SETPC_B64
+     BlockList blocks;
+ };
+ 
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/translate/translate.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/translate/translate.cpp
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/translate/translate.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/translate/translate.cpp
+@@ -1434,6 +1434,17 @@
+     pc = start_pc;
+     for (const auto& inst : inst_list) {
+         pc += inst.length;
++
++        // A resolved jump table's load: its value is only used by the S_SETPC_B64, which the
++        // control flow graph turned into compares on the slot offset.
++        if (!skipped_loads.empty() &&
++            std::ranges::find(skipped_loads, pc - inst.length) != skipped_loads.end()) {
++            const IR::ScalarReg dst{inst.dst[0].code};
++            for (u32 i = 0; i < 2; ++i) {
++                ir.SetScalarReg(dst + i, ir.Imm32(0));
++            }
++            continue;
++        }
+ 
+         // Special case for emitting fetch shader.
+         if (inst.opcode == Opcode::S_SWAPPC_B64) {
+@@ -1449,11 +1460,18 @@
+         // taken (Scc0) by the lanes of the quads without a live lane
+         const IR::U1 runs_on{ir.InverseBallot(WholeQuadMask(GetSrc64(wqm->src[0])))};
+         block->branch_cond = ir.ConditionRef(ir.LogicalNot(runs_on));
+-    } else if (cond != IR::Condition::True && cond != IR::Condition::False) {
++    } else if (cond != IR::Condition::True && cond != IR::Condition::False &&
++               cond != IR::Condition::Switch) {
+         block->branch_cond = ir.ConditionRef(ir.Condition(cond));
+     }
+ }
+ 
++void Translator::EmitSwitchCondition(IR::Block* block, u32 sgpr, u32 value) {
++    ir = IR::IREmitter{*block, block->end()};
++    block->branch_cond =
++        ir.ConditionRef(ir.IEqual(ir.GetScalarReg(IR::ScalarReg(sgpr)), ir.Imm32(value)));
++}
++
+ void Translator::TranslateInstruction(const GcnInst& inst) {
+     // Emit instructions for each category.
+     switch (inst.category) {
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/translate/translate.h b/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/translate/translate.h
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/translate/translate.h
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/frontend/translate/translate.h
+@@ -67,6 +67,15 @@
+ 
+     // fall_through: the first instruction of the block a conditional branch falls through to
+     // (nullptr if none); see WqmExecBranch in translate.cpp.
++    // A jump table case (Gcn::Block cond Switch): the block branches when SGPR `sgpr` equals
++    // `value`. Called after Translate; the block may hold no instructions.
++    void EmitSwitchCondition(IR::Block* block, u32 sgpr, u32 value);
++
++    // Instructions (by pc) not to translate: the loads of resolved jump tables (Gcn::CFG).
++    void SetSkippedLoads(std::vector<u32> pcs) {
++        skipped_loads = std::move(pcs);
++    }
++
+     void Translate(IR::Block* block, u32 pc, IR::Condition cond,
+                    std::span<const GcnInst> inst_list, const GcnInst* fall_through = nullptr);
+     void TranslateInstruction(const GcnInst& inst);
+@@ -429,6 +438,7 @@
+     bool opcode_missing = false;
+     bool valid_mask_exported = false;
+     u32 pc{};
++    std::vector<u32> skipped_loads;
+ };
+ 
+ } // namespace Shader::Gcn
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/ir/condition.h b/3rdparty/gcn-recompiler/src/shader_recompiler/ir/condition.h
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/ir/condition.h
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/ir/condition.h
+@@ -17,6 +17,9 @@
+     Vccnz,
+     Execz,
+     Execnz,
++    // A case of a resolved jump table (S_SETPC_B64): the block's switch SGPR equals its switch value
++    // (Gcn::Block::switch_sgpr / switch_value). The translator emits the compare.
++    Switch,
+ };
+ 
+ constexpr std::string_view NameOf(Condition condition) {
+@@ -37,6 +40,8 @@
+         return "Execz";
+     case Condition::Execnz:
+         return "Execnz";
++    case Condition::Switch:
++        return "Switch";
+     default:
+         UNREACHABLE();
+     }
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/recompiler.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/recompiler.cpp
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/recompiler.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/recompiler.cpp
+@@ -34,6 +34,7 @@
+ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
+                           RuntimeInfo& runtime_info, const Profile& profile) {
+     Gcn::Translator translator{program.info, runtime_info, profile};
++    translator.SetSkippedLoads(cfg.SkippedLoads());
+     for (auto& block : cfg) {
+         const u32 start = block.begin_index;
+         const u32 size = block.end_index - start + 1;
+@@ -44,6 +45,10 @@
+             block.branch_false ? &program.ins_list[block.branch_false->begin_index] : nullptr;
+         translator.Translate(ir_block, block.begin, block.cond,
+                              std::span{program.ins_list}.subspan(start, size), fall_through);
++        if (block.cond == IR::Condition::Switch) {
++            translator.EmitSwitchCondition(ir_block, static_cast<u32>(block.switch_sgpr),
++                                           block.switch_value);
++        }
+         program.blocks.push_back(ir_block);
+     }
+     translator.EmitPrologue(program.blocks.front());
+@@ -63,7 +68,8 @@
+ }
+ 
+ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Info& info,
+-                             RuntimeInfo& runtime_info, const Profile& profile) {
++                             RuntimeInfo& runtime_info, const Profile& profile,
++                             Gcn::CFG::CodeReader read_code) {
+     // Ensure first instruction is expected.
+     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
+     if (code[0] != token_mov_vcchi) {
+@@ -85,7 +91,7 @@
+ 
+     // Create control flow graph
+     Common::ObjectPool<Gcn::Block> gcn_block_pool{64};
+-    Gcn::CFG cfg{gcn_block_pool, program.ins_list};
++    Gcn::CFG cfg{gcn_block_pool, program.ins_list, std::move(read_code)};
+     EmitControlFlowGraph(program, pools, cfg, runtime_info, profile);
+ 
+     // On NVIDIA GPUs HW interpolation of clip distance values seems broken, and we need to emulate
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/recompiler.h b/3rdparty/gcn-recompiler/src/shader_recompiler/recompiler.h
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/recompiler.h
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/recompiler.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include "common/object_pool.h"
++#include "shader_recompiler/frontend/control_flow_graph.h"
+ #include "shader_recompiler/ir/basic_block.h"
+ #include "shader_recompiler/ir/program.h"
+ 
+@@ -27,8 +28,10 @@
+     }
+ };
+ 
++// read_code: reads the shader's memory past the program (jump tables), see Gcn::CFG::CodeReader.
+ [[nodiscard]] IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools,
+                                            Info& info, RuntimeInfo& runtime_info,
+-                                           const Profile& profile);
++                                           const Profile& profile,
++                                           Gcn::CFG::CodeReader read_code = {});
+ 
+ } // namespace Shader
+diff --git a/3rdparty/gcn-recompiler/tools/gcn_test.mm b/3rdparty/gcn-recompiler/tools/gcn_test.mm
+--- a/3rdparty/gcn-recompiler/tools/gcn_test.mm
++++ b/3rdparty/gcn-recompiler/tools/gcn_test.mm
+@@ -1058,6 +1058,14 @@
+     gcn_stage_from_regs(regs.data(), regs.size(), hw, &reg_addr, d.user_data);
+     d.code_addr = code_addr ? code_addr : reg_addr;
+     mem.Add(d.code_addr, code.data(), code.size()); // the shader itself is guest memory too
++    // <name>.tail.bin: the guest bytes right after the program (jump tables live there),
++    // written by PS4_DUMP_SHADERS
++    if (std::ifstream tail{base + ".tail.bin", std::ios::binary}) {
++        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(tail)), {});
++        if (!bytes.empty()) {
++            mem.Add(d.code_addr + code.size(), bytes.data(), bytes.size());
++        }
++    }
+     d.code = reinterpret_cast<const uint32_t*>(code.data());
+     d.code_size = uint32_t(code.size() & ~3u);
+     d.runtime = &rt;
+diff --git a/docs/gcn-recompiler-custom-patches.md b/docs/gcn-recompiler-custom-patches.md
+--- a/docs/gcn-recompiler-custom-patches.md
++++ b/docs/gcn-recompiler-custom-patches.md
+@@ -509,3 +509,11 @@
+ - **Rationale**: NHL 24 (run dumpsetpc, 2026-12-07). Six compute kernels (0x720549000, 0x720d1e000, 0x720ded000, 0x721042000, 0x7210ab000, 0x72112a000) sample an MSAA array T#. They failed with `resource_patching_pass.cpp:2634 Unreachable code`, and older runs hit `spirv_emit_context.cpp ImageType: Invalid texture type Color2DMsaaArray`. Two vertex shaders (0x721d7c000, 0x7235c9800) read null V#s (base 0, `dword3` 0x06d50e80 and 0x33be4cc0, not real buffer words) whose bit 23 is set. They failed with `CalculateBufferAddress: Thread ID buffer addressing is not supported outside of compute`. Each failed shader's draws or dispatches were skipped. The renderer already creates `MTLTextureType2DMultisampleArray` textures for type 15 T#s.
+ - **Test**: the dumped programs with `gcn_test --zero-mem` and a forced sharp. `GCN_TEST_FAKE_SHARP="00001000 00A00000 003FC0FF F0020FAC 001FE003 0 0 0"` gives every slot a 4-sample, 4-layer MSAA array. The old code fails all six kernels at 2634, as in the game. The new code emits `texture2d_ms_array` and `read(xy, slice, 0)`. The remaining Metal error there is the test's own: the forced sharp also makes the kernels' storage images multisampled, which Metal cannot write. `GCN_TEST_FAKE_SHARP="00000000 00000000 00000005 06d50e80 …"` (twice) fails both vertex shaders at 2330 with the old code and passes with the new one. All 8 pass `--zero-mem` without a forced sharp, as before.
+ - **Limits**: A real `ADD_TID_ENABLE` buffer outside compute (base != 0) still asserts: the lane order of a vertex or pixel wave has no Metal equivalent.
++
++### 6.33 S_SETPC_B64 jump tables
++
++- **Files**: `frontend/control_flow_graph.cpp/.h` (`ResolveSetPcJumpTable`, `LowerJumpTables`, `LowerJumpTable`, `RemoveUnreachableBlocks`, `CFG::CodeReader`, `CFG::JumpTable`, `SkippedLoads`), `ir/condition.h` (`Condition::Switch`), `frontend/translate/translate.cpp/.h` (`EmitSwitchCondition`, skipped table loads), `recompiler.cpp/.h` (`TranslateProgram` takes a code reader), `api/gcn_recompiler.cpp` (reads the program, then guest memory through `read_guest`), `tools/gcn_test.mm` (loads `<name>.tail.bin`); renderer `pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm` (`PS4_DUMP_SHADERS` also writes `<stage>_<addr>.tail.bin`, the 4 KiB after the program).
++- **Change**: An `S_SETPC_B64` whose target is `getpc + s[B:B+1]`, with `s[B:B+1]` loaded by `s_load_dwordx2` from a PC-relative table (`getpc; s_add_u32 lit; s_addc_u32 0`) at slot offset `sO = min(index, K) << 3` (optionally `+ c`, a table that starts `c` bytes in), is resolved at compile time. The CFG reads the K + 1 entries from the shader's memory (the table sits after the program) and labels each target. After `SplitDivergenceScopes`, the jump becomes a chain of two-way branches on `sO == slot offset` (condition `Switch`): the jump's block tests the first slot, each added empty block the next, and the last one's false edge is the last slot (the default). Trailing slots that share the default's target are dropped. The added blocks take the unused begin keys just below the jump block's end, so they follow it in the block order. The structurizer works in that order: placed at the end of the program, it built an `if` without a body ("Successor already inserted"). And it never links two adjacent blocks without a branch, so no added block ends in an unconditional jump. The table load is not translated (its base is a code address, not constant memory); its destination SGPRs are set to 0. `RemoveUnreachableBlocks` now removes every block not reachable from the entry, not only those without predecessors: a case that no slot selects, and what only it branches to, left blocks whose predecessor was gone, and `ComputeDominators` crashed on them. A table that is not readable, or whose entry is not an instruction, keeps the old assertion.
++- **Rationale**: NHL 24 (runs play-1210, dumpsetpc3, setpcfix1, 2026-12-10): 13 pixel shaders (Frostbite, menus and roster screens) failed with `S_SETPC_B64 without a resolvable offset` and their draws were skipped, with or without mods. All use this pattern with K = 12 or 15. ps_7219ee800 and ps_7228a0000 have two tables in one data block (the second with `c = 0x68`). The real tables are in reverse order, and some slots go straight to the join block after the cases.
++- **Test**: the 13 dumps of run setpcfix1 with their `.tail.bin` (real tables), `gcn_test --zero-mem`: all 13 compile, Metal accepts them, and no block with instructions is left out of the structured program's post order (before: all failed in `EmitLabels`). The MSL of ps_721799000 has `min(x, 15u) << 3u` and compares against the slot offsets. `--selftest` 7/7. Of the other dumped shaders, the only failures are the same 3 compute shaders as before (`BufferAtomicU32`, not dword aligned).
++- **Limits**: Only this exact pattern, with at most `end - begin - 1` cases for the jump's block (checked).
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm
+@@ -760,6 +760,17 @@
+     if (!f) return;
+     fwrite(code, 4, n, f);
+     fclose(f);
++    // the bytes after the program: S_SETPC_B64 jump tables live there (gcn_test reads .tail.bin)
++    {
++        const uint64_t tail_addr = addr + n * 4;
++        size_t tail = tail_addr < ctx->mem_size ? (size_t)(ctx->mem_size - tail_addr) : 0;
++        if (tail > 4096) tail = 4096;
++        snprintf(path, sizeof(path), "%s/%s_%llx.tail.bin", dir, stage, (unsigned long long)addr);
++        if (tail && (f = fopen(path, "wb"))) {
++            fwrite(ctx->mem_base + tail_addr, 1, tail, f);
++            fclose(f);
++        }
++    }
+     snprintf(path, sizeof(path), "%s/%s_%llx.txt", dir, stage, (unsigned long long)addr);
+     f = fopen(path, "w");
+     if (!f) return;
