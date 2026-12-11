@@ -7,6 +7,8 @@ No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
 
+New in 26.12.10 r4: the ice reflects the boards and players again (they were switched off because
+they made the ice glow white; the r2 fix removed the cause).
 New in 26.12.10 r3: a Sharpening setting (Off/Low/Medium/High, Cmd+, while playing) for a crisper
 picture, and a Renderer setting to try Metal 4 (experimental; Metal 3 stays the default).
 New in 26.12.10 r2: the ice is no longer dark before the opening faceoff with PS4 Pro mode off;
@@ -89,8 +91,7 @@ What we know is wrong, roughly in the order we plan to work on it. F12 reports o
 2. The glass behind the players reflects too white.
 3. The netting above the glass is too bright, with wavy bands.
 4. Striped ice in goal replays; replay close-ups look a bit off. Some motion blur/trailing.
-5. Some faces can look dark; the ice is slightly flat (its reflections are off because they made
-   the ice glow white).
+5. Some faces can look dark.
 6. Rare crashes or freezes can still happen: please send an F12 report zip.
 
 

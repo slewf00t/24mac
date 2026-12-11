@@ -37,7 +37,7 @@ The **Changelog** button in 24mac lists what changed in each version.
 
 ## Known issues
 
-- Some faces look dark and the ice looks flat at times.
+- Some faces look dark.
 - A blue rectangle can flash when the arena banner fades.
 - Glass looks white and the netting too bright in some camera angles.
 - Replay ice can show stripes.

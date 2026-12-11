@@ -6467,3 +6467,36 @@ diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_metal.mm b/pkg/runtime/
          if ((int)dw != g_width || (int)dh != g_height) {
              g_width = (int)dw;
              g_height = (int)dh;
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+@@ -3255,7 +3255,7 @@
+     }
+ }
+ 
+-// NHL24 ice fix (FIX 22; PS4_NHL24_ICE_FIX=0 disables it). NHL 24's tiled-lighting compute shaders add a
++// NHL24 ice fix (FIX 22; OFF by default since fix 42, PS4_NHL24_ICE_FIX=1 turns it on). NHL 24's tiled-lighting compute shaders add a
+ // specular reflection term (probes + SSR) that makes the ice far too bright here. It is computed in
+ // an if/else whose if-branch ends with three assignments clamped with isnan(65504.0), and whose
+ // else-branch assigns the same three variables:
+@@ -3294,7 +3294,9 @@
+ } // namespace
+ 
+ void IceFixMsl(const Shader* s, std::string& msl) {
+-    static const bool on = [] { const char* e = getenv("PS4_NHL24_ICE_FIX"); return !(e && e[0] == '0'); }();
++    // Off by default: the white glow it hid came from the async SSAO/filter passes reading reused
++    // memory (fix 42); with fix 42 the game's own ice reflections render correctly.
++    static const bool on = [] { const char* e = getenv("PS4_NHL24_ICE_FIX"); return e && e[0] == '1'; }();
+     if (!on || msl.find("isnan(65504.0)") == std::string::npos) return;
+     // split into lines (start offsets), without the '\n'
+     std::vector<size_t> st;
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
+@@ -13,7 +13,7 @@
+     "Restart Now", "Later", "The settings could not be saved.", "The game could not be restarted.",
+     "Settings…", "Quit %@", "Close Window",
+     "Swap A/B and X/Y buttons (Xbox-style controllers)",
+-    "Resolution:", "1920×1080 (native)", "Window size (MetalFX)",
++    "Resolution:", "1920×1080 (no upscaling)", "Window size (MetalFX)",
+     "Renderer (after a restart):", "Metal 3 (default)", "Metal 4 (experimental)",
+     "Sharpening:", "Off", "Low", "Medium", "High"};
+ 
