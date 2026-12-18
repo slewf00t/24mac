@@ -7157,3 +7157,2966 @@ diff -ruN a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h b/pkg/ru
      ST_COUNT
  } Ps4SettingsText;
  
+diff --git a/pkg/runtime/core/ps4_settings_file.c b/pkg/runtime/core/ps4_settings_file.c
+--- a/pkg/runtime/core/ps4_settings_file.c
++++ b/pkg/runtime/core/ps4_settings_file.c
+@@ -7,9 +7,31 @@
+ 
+ #define SETTINGS_FILE_MAX (64 * 1024)
+ 
+-static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face", "metal", "sharpen", "nextgame"};
+-#define NOWNED 9
++static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face", "metal", "sharpen", "nextgame", "mailbox", "fill", "preset", "custom1", "custom2", "custom3", "name1", "name2", "name3"};
++#define NOWNED ((int)(sizeof(kOwned) / sizeof(kOwned[0])))
+ 
++static int custom_bits(int v) { return v >= 0 && v <= PS4_GFX_ALL && (v & PS4_GFX_RES) != PS4_GFX_RES ? v : -1; }
++
++int ps4_settings_custom_index(int preset) {
++    return preset >= PS4_PRESET_CUSTOM1 && preset < PS4_PRESET_CUSTOM1 + PS4_CUSTOM_COUNT ? preset - PS4_PRESET_CUSTOM1 : -1;
++}
++
++void ps4_settings_set_name(char out[PS4_CUSTOM_NAME_MAX], const char *name) {
++    size_t n = 0;
++    while (*name == ' ') name++;
++    for (; *name; name++) {
++        if ((unsigned char)*name < 32 || *name == 127) continue;
++        if (n == PS4_CUSTOM_NAME_MAX - 1) {
++            while (n && ((unsigned char)out[n - 1] & 0xc0) == 0x80) n--; // the rest of a cut character
++            if (n && (unsigned char)out[n - 1] >= 0xc0) n--;
++            break;
++        }
++        out[n++] = *name;
++    }
++    while (n && out[n - 1] == ' ') n--;
++    out[n] = 0;
++}
++
+ static int owned_value(const Ps4SettingsFile *s, int k) {
+     switch (k) {
+     case 0: return s->lang;
+@@ -20,10 +42,19 @@
+     case 5: return s->swap_face != 0;
+     case 6: return s->metal == 3 || s->metal == 4 ? s->metal : 0;
+     case 7: return s->sharpen >= 0 && s->sharpen <= 3 ? s->sharpen : 0;
+-    default: return s->nextgame != 0;
++    case 8: return s->nextgame != 0;
++    case 9: return s->mailbox != 0;
++    case 10: return s->fill >= 0 && s->fill <= 2 ? s->fill : 0;
++    case 11: return s->preset >= 0 && s->preset < PS4_PRESET_COUNT ? s->preset : 0;
++    default: return custom_bits(s->custom[k - 12]);
+     }
+ }
+ 
++static void write_owned(FILE *out, const Ps4SettingsFile *s, int k) {
++    if (k >= NOWNED - PS4_CUSTOM_COUNT) fprintf(out, "%s=%s\n", kOwned[k], s->name[k - (NOWNED - PS4_CUSTOM_COUNT)]);
++    else fprintf(out, "%s=%d\n", kOwned[k], owned_value(s, k));
++}
++
+ // The index in kOwned of the line's key (the text before '='), or -1.
+ static int owned_key(const char *line, size_t len) {
+     const char *eq = memchr(line, '=', len);
+@@ -39,10 +70,16 @@
+     FILE *f = fopen(path, "r");
+     if (!f) return false;
+     s->metal = 0;
++    s->preset = PS4_PRESET_NORMAL;
++    for (int i = 0; i < PS4_CUSTOM_COUNT; i++) s->custom[i] = -1, s->name[i][0] = 0;
+     char line[256];
+     while (fgets(line, sizeof(line), f)) {
+         char key[64];
+         int v;
++        if (!strncmp(line, "name", 4) && line[4] >= '1' && line[4] <= '3' && line[5] == '=') {
++            ps4_settings_set_name(s->name[line[4] - '1'], line + 6);
++            continue;
++        }
+         if (sscanf(line, "%63[^=]=%d", key, &v) != 2) continue;
+         if (!strcmp(key, "lang")) s->lang = v;
+         else if (!strcmp(key, "pro")) s->pro = v != 0;
+@@ -51,6 +88,10 @@
+         else if (!strcmp(key, "vibration")) s->vibration = v != 0;
+         else if (!strcmp(key, "swap_face")) s->swap_face = v != 0;
+         else if (!strcmp(key, "nextgame")) s->nextgame = v != 0;
++        else if (!strcmp(key, "fill")) s->fill = v >= 0 && v <= 2 ? v : 0;
++        else if (!strcmp(key, "preset")) s->preset = v >= 0 && v < PS4_PRESET_COUNT ? v : 0;
++        else if (!strncmp(key, "custom", 6) && key[6] >= '1' && key[6] <= '3' && !key[7]) s->custom[key[6] - '1'] = custom_bits(v);
++        else if (!strcmp(key, "mailbox")) s->mailbox = v != 0;
+         else if (!strcmp(key, "sharpen")) s->sharpen = v >= 0 && v <= 3 ? v : 0;
+         else if (!strcmp(key, "metal")) s->metal = (v == 3 || v == 4) ? v : 0;
+     }
+@@ -86,12 +127,12 @@
+             fwrite(line, 1, len, out);
+             fputc('\n', out);
+         } else if (!written[k]) {
+-            fprintf(out, "%s=%d\n", kOwned[k], owned_value(s, k));
++            write_owned(out, s, k);
+             written[k] = true;
+         }
+     }
+     for (int k = 0; k < NOWNED; k++) {
+-        if (!written[k]) fprintf(out, "%s=%d\n", kOwned[k], owned_value(s, k));
++        if (!written[k]) write_owned(out, s, k);
+     }
+     bool ok = fflush(out) == 0 && fsync(fileno(out)) == 0;
+     ok = fclose(out) == 0 && ok;
+@@ -114,3 +155,14 @@
+     fclose(f);
+     return false;
+ }
++
++int ps4_settings_graphics(const Ps4SettingsFile *s) {
++    if (s->preset == PS4_PRESET_LOFI) return PS4_GFX_LOFI;
++    if (s->preset == PS4_PRESET_BALANCED) return PS4_GFX_BALANCED;
++    const int i = ps4_settings_custom_index(s->preset);
++    if (i >= 0) {
++        const int bits = custom_bits(s->custom[i]);
++        return bits < 0 ? 0 : bits;
++    }
++    return 0;
++}
+diff --git a/pkg/runtime/core/ps4_settings_file.h b/pkg/runtime/core/ps4_settings_file.h
+--- a/pkg/runtime/core/ps4_settings_file.h
++++ b/pkg/runtime/core/ps4_settings_file.h
+@@ -9,6 +9,25 @@
+ extern "C" {
+ #endif
+ 
++// local: what a graphics preset changes. Normal: none of them, Lofi: all of them.
++enum {
++    PS4_GFX_NO_CROWD = 1,
++    PS4_GFX_NO_LIGHTS = 2,   // pregame light show and two low-resolution effects
++    PS4_GFX_SIMPLE_ICE = 4,  // no reflection term in the ice lighting
++    PS4_GFX_FAST_MATH = 8,   // after a restart
++    PS4_GFX_COMPRESS = 16,   // after a restart
++    PS4_GFX_RES_720 = 32,    // the game draws its 3D picture at 1280x720 ...
++    PS4_GFX_RES_810 = 64,    // ... or at 1440x810 instead of up to 1920x1080
++    PS4_GFX_RES = PS4_GFX_RES_720 | PS4_GFX_RES_810,
++    PS4_GFX_LOFI = 63,
++    PS4_GFX_BALANCED = 31 | PS4_GFX_RES_810, // Lofi with a sharper picture
++    PS4_GFX_ALL = 127
++};
++#define PS4_CUSTOM_COUNT 3
++// The numbers are stored in the settings file. Custom presets are PS4_PRESET_CUSTOM1 .. + PS4_CUSTOM_COUNT - 1.
++enum { PS4_PRESET_NORMAL, PS4_PRESET_LOFI, PS4_PRESET_CUSTOM1, PS4_PRESET_BALANCED = PS4_PRESET_CUSTOM1 + PS4_CUSTOM_COUNT, PS4_PRESET_COUNT };
++#define PS4_CUSTOM_NAME_MAX 64 // bytes of UTF-8 with the end
++
+ typedef struct {
+     int lang;    // Orbis language code
+     int pro;     // PS4 Pro mode, 0 or 1
+@@ -18,6 +37,11 @@
+     int swap_face; // NHL24/24mac: swap A/B and X/Y of Xbox-style controllers, 0 or 1
+     int sharpen; // NHL24/24mac: RCAS sharpening of the presented frame, 0 off, 1 low, 2 medium, 3 high
+     int nextgame; // NHL24/24mac: Play Now defaults to the favorite team's next real game, 0 or 1
++    int mailbox; // local: present mode mailbox (the game never waits for the display), 0 or 1
++    int preset;  // local: graphics preset, PS4_PRESET_*
++    int custom[3]; // local: the PS4_GFX_* bits of each custom preset, -1 while it is empty
++    char name[3][PS4_CUSTOM_NAME_MAX]; // local: the name the user gave each custom preset, "" for none
++    int fill;    // local: picture in the window, 0 whole (black bars), 1 crop to fill, 2 stretch to fill
+     int metal;   // renderer backend 3 or 4; 0 when the file has none (automatic). The settings window sets it.
+ } Ps4SettingsFile;
+ 
+@@ -31,6 +55,13 @@
+ // file in the same directory, then rename). Returns false on an I/O error or a file over 64 KiB.
+ bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s);
+ 
++// local: the PS4_GFX_* bits of the chosen preset.
++int ps4_settings_graphics(const Ps4SettingsFile *s);
++// local: the index of a custom preset (0..2), or -1 for the built-in ones.
++int ps4_settings_custom_index(int preset);
++// local: copies a preset name without line breaks and control characters, cut at a whole character.
++void ps4_settings_set_name(char out[PS4_CUSTOM_NAME_MAX], const char *name);
++
+ // Loads the settings of game `key` from dir into s. Without <key>.cfg the files of older builds,
+ // named after the app root's base name, are read: <base>.cfg, then <base>.lang (the language only).
+ // Returns whether the user's choice for this game is known, false to ask for it: a .lang file and
+diff --git a/pkg/runtime/core/recomp_runtime.h b/pkg/runtime/core/recomp_runtime.h
+--- a/pkg/runtime/core/recomp_runtime.h
++++ b/pkg/runtime/core/recomp_runtime.h
+@@ -145,6 +145,15 @@
+ int ps4_host_setting_metal(void);
+ // Sharpening of the presented frame: 0 off, 1 low, 2 medium, 3 high (applies at once).
+ int ps4_host_setting_sharpen(void);
++int ps4_host_setting_fill(void); // local: 0 whole picture, 1 crop to fill, 2 stretch to fill; applies at once
++// local: the PS4_GFX_* bits in use (ps4_settings_file.h). Crowd and lights apply at once, the rest at startup.
++int ps4_host_setting_graphics(void);
++// local: the next two are read from it. Half-rate and quiet shaders are test switches set by the environment only.
++int ps4_host_setting_fastmath(void);
++int ps4_host_setting_compress(void);
++int ps4_host_setting_quietshaders(void); // 1 = no log message in the shaders' loop guard; applies at startup
++int ps4_host_setting_halfrate(void);
++int ps4_host_setting_mailbox(void); // local: 1 = present mode mailbox; applies at startup
+ int ps4_host_setting_hud(void);
+ int ps4_host_setting_vibration(void); // rumble; read on every pad read
+ int ps4_host_setting_nextgame(void); // NHL24/24mac: Play Now next-real-game default (settings)
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_backend_metal3.mm
+@@ -6,6 +6,8 @@
+ // code of the renderer site named in its comment (ps4_gnm_draw.mm before the backend seam).
+ #include "ps4_gnm_backend_metal3.h"
+ 
++extern "C" int ps4_host_setting_quietshaders(void); // local: settings window
++
+ #include <stdio.h>
+ 
+ #include <algorithm>
+@@ -43,7 +45,8 @@
+ // ps4_gnm_loop_budget.h): each message printed once.
+ // shortcut: Metal 3 only (the Metal 4 backend sets no log state), add it there when it is the default.
+ static id<MTLCommandQueue> NewLoggingQueue(id<MTLDevice> dev) {
+-    if (@available(macOS 15.0, *)) {
++    static const bool quiet = ps4_host_setting_quietshaders() != 0; // local: no shader writes a message
++    if (@available(macOS 15.0, *)) if (!quiet) {
+         static id<MTLLogState> logs;
+         static dispatch_once_t once;
+         dispatch_once(&once, ^{
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+@@ -27,6 +27,8 @@
+ #import <ImageIO/ImageIO.h>
+ #import <CoreGraphics/CoreGraphics.h>
+ 
++#include <chrono>
++#include <map>
+ #include <dispatch/dispatch.h>
+ #include <dirent.h>
+ #include <time.h>
+@@ -96,9 +98,15 @@
+ volatile int g_ps4_gnm_dump_request;
+ 
+ extern "C" void ps4_host_quit(int code) __attribute__((noreturn));
++extern "C" int ps4_host_setting_graphics(void);
++extern "C" int ps4_host_setting_pro_mode(void);
++extern "C" int ps4_host_setting_quietshaders(void);
++extern "C" int ps4_host_setting_fastmath(void); // local speed switches (settings window)
++extern "C" int ps4_host_setting_halfrate(void);
+ extern "C" int ps4_host_setting_metal(void); // ps4_settings.m: the renderer chosen in the settings
+ extern "C" int32_t sceKernelIsNeoMode(void);
+ 
++extern "C" volatile int g_ps4_trace_request;
+ namespace ps4draw {
+ using namespace ps4gnm;
+ 
+@@ -3283,7 +3291,8 @@
+ void IceFixMsl(const Shader* s, std::string& msl) {
+     // Off by default: the white glow it hid came from the async SSAO/filter passes reading reused
+     // memory (fix 42); with fix 42 the game's own ice reflections render correctly.
+-    static const bool on = [] { const char* e = getenv("PS4_NHL24_ICE_FIX"); return e && e[0] == '1'; }();
++    static const bool on = [] { const char* e = getenv("PS4_NHL24_ICE_FIX");
++                                return e && *e ? e[0] == '1' : (ps4_host_setting_graphics() & 4) != 0; }(); // local: preset
+     if (!on || msl.find("isnan(65504.0)") == std::string::npos) return;
+     // split into lines (start offsets), without the '\n'
+     std::vector<size_t> st;
+@@ -3421,8 +3430,12 @@
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+     opt.fastMathEnabled = NO;
+ #pragma clang diagnostic pop
++    // local: "fast math" switch. Relaxed, not Fast: the recompiled shaders rely on NaN and infinity.
++    if (@available(macOS 15.0, *)) {
++        if (ps4_host_setting_fastmath()) opt.mathMode = MTLMathModeRelaxed;
++    }
+     opt.preserveInvariance = YES;
+-    if (@available(macOS 15.0, *)) opt.enableLogging = YES; // the loop budget's message
++    if (@available(macOS 15.0, *)) opt.enableLogging = !ps4_host_setting_quietshaders(); // the loop budget's message
+     return opt;
+ }
+ 
+@@ -3442,7 +3455,8 @@
+     if (getenv("PS4_GNM_NO_SHADER_CACHE")) return;
+     const std::string title_dir = ps4gnm_shader_cache::TitleDir();
+     if (title_dir.empty()) return;
+-    S.msl_cache_dir = title_dir + "/msl";
++    // local: shaders without the log message have their own folder, or the warm-up would compile both sets
++    S.msl_cache_dir = title_dir + (ps4_host_setting_quietshaders() ? "/msl-quiet" : "/msl");
+     [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:S.msl_cache_dir.c_str()]
+                               withIntermediateDirectories:YES attributes:nil error:nil];
+     S.pso_list_path = S.msl_cache_dir + "/pipelines.bin";
+@@ -3675,7 +3689,7 @@
+         return e ? (uint32_t)strtoul(e, nullptr, 0) : ps4gnm::kShaderLoopBudget;
+     }();
+     bool log = false;
+-    if (@available(macOS 15.0, *)) log = true;
++    if (@available(macOS 15.0, *)) log = !ps4_host_setting_quietshaders(); // local: the guard itself stays
+     return ps4gnm::AddLoopBudget(msl_str, budget, log, Fnv(msl_str.data(), msl_str.size()));
+ }
+ 
+@@ -10501,6 +10515,148 @@
+     return S.trace_count && idx >= S.trace_start && idx < S.trace_start + S.trace_count;
+ }
+ 
++// local: PS4_GNM_SKIP_SHADERS="vs:2b3c400,ps:1f00000,..." (hex addresses, as the [gnm-trace] draw lines
++// print them) skips every draw using one of those shaders (performance experiments: drops what they draw).
++struct UserSkipEntry { int kind; uint64_t addr; }; // kind 0 vs, 1 ps, 2 cs
++const std::vector<UserSkipEntry>& UserSkipList() {
++    using Entry = UserSkipEntry;
++    static const std::vector<Entry> list = [] {
++        std::vector<Entry> v;
++        const char* e = getenv("PS4_GNM_SKIP_SHADERS");
++        for (const char* c = e ? e : ""; *c;) {
++            while (*c == ',' || *c == ' ') c++;
++            if (!*c) break;
++            int kind = 0;
++            if (!strncasecmp(c, "ps:", 3)) { kind = 1; c += 3; }
++            else if (!strncasecmp(c, "cs:", 3)) { kind = 2; c += 3; }
++            else if (!strncasecmp(c, "vs:", 3)) c += 3;
++            char* end = nullptr;
++            const uint64_t a = strtoull(c, &end, 16);
++            if (end == c) break;
++            v.push_back({kind, a});
++            fprintf(stderr, "[gnm-draw] PS4_GNM_SKIP_SHADERS: skipping %s 0x%llx\n",
++                    kind == 2 ? "dispatches of CS" : kind == 1 ? "draws with PS" : "draws with VS", (unsigned long long)a);
++            c = end;
++        }
++        return v;
++    }();
++    return list;
++}
++// local: what the graphics preset leaves out of NHL 24 1.60 (CUSA37933; found with F12 frame traces). The setting
++// is 0 for other games.
++// Shaders are recognized by their program hash (gcn_shader_info::pgm_hash), not by where the game put them.
++bool CrowdShader(uint64_t vs_hash, uint64_t ps_hash) {
++    switch (ps_hash) { // pixel shaders only the crowd uses (12 traced games), whatever vertex shader comes with them
++    case 0xf2bc5082: case 0x3d4add61: case 0x0d5fcbac: case 0x0ff4ebf7: case 0x175026f7: return true;
++    }
++    switch (vs_hash) { // near bodies, clothes and props; far fans; loose heads, arms and skin
++    case 0x2a63d4f2: case 0xe4b57832: case 0x4b01c1f6: case 0x114e58ce: case 0xb3191060:
++    case 0x1ad1f532: case 0xa7a6ede7: case 0xb3a64028: case 0xb582d3a2: case 0xe62fc22a: return true;
++    }
++    return false;
++}
++bool PresetSkipsDraw(const Shader* vs, const Shader* ps, uint64_t ps_addr, const ColorTarget& c0) {
++    const int gfx = ps4_host_setting_graphics();
++    if (!(gfx & 3)) return false;
++    const uint64_t vs_hash = vs ? vs->info.pgm_hash : 0, ps_hash = ps ? ps->info.pgm_hash : 0;
++    if ((gfx & 1) && CrowdShader(vs_hash, ps_hash)) {
++        static std::set<std::pair<uint64_t, uint64_t>>& told = *new std::set<std::pair<uint64_t, uint64_t>>;
++        if (told.insert({vs_hash, ps_hash}).second)
++            fprintf(stderr, "[crowd] hidden: VS 0x%llx (hash %08llx) PS 0x%llx (hash %08llx)\n", (unsigned long long)vs->code_addr,
++                    (unsigned long long)vs_hash, (unsigned long long)ps_addr, (unsigned long long)ps_hash);
++        return true;
++    }
++    if (gfx & 2) {
++        // pregame light cones and flares; the second program is too small to tell apart by its hash alone
++        if (ps_hash == 0xe5a3986c || (ps_hash == 0xcd334312 && ps_addr == 0x72000b900)) return true;
++        // two low-resolution effects without a visible change; PS4 Pro mode places its targets elsewhere
++        static const bool pro = ps4_host_setting_pro_mode() != 0;
++        if (!pro && c0.bound && (c0.address == 0x6d0040000 || c0.address == 0x6d0278000)) return true;
++    }
++    return false;
++}
++bool UserSkipsDraw(uint64_t vs_addr, uint64_t ps_addr) {
++    for (const UserSkipEntry& en : UserSkipList())
++        if (en.kind < 2 && en.addr && en.addr == (en.kind ? ps_addr : vs_addr)) return true;
++    return false;
++}
++bool UserSkipsDispatch(uint64_t cs_addr) {
++    for (const UserSkipEntry& en : UserSkipList())
++        if (en.kind == 2 && en.addr == cs_addr) return true;
++    return false;
++}
++
++// local: "half-rate effects" switch: these compute shaders run on every second presented frame and their
++// last output is reused on the others. NHL 24 (Pro mode off) glow pass, or PS4_GNM_HALF_SHADERS="7213..,..." (hex).
++bool UserHalfRateSkips(uint64_t cs_addr) {
++    if (!ps4_host_setting_halfrate() || !(S.present_idx & 1)) return false;
++    static const std::vector<uint64_t> list = [] {
++        std::vector<uint64_t> v;
++        const char* e = getenv("PS4_GNM_HALF_SHADERS");
++        for (const char* c = e && *e ? e : "72135a000"; *c;) {
++            while (*c == ',' || *c == ' ') c++;
++            char* end = nullptr;
++            const uint64_t a = strtoull(c, &end, 16);
++            if (end == c) break;
++            v.push_back(a);
++            fprintf(stderr, "[gnm-draw] half-rate effects: CS 0x%llx every second frame\n", (unsigned long long)a);
++            c = end;
++        }
++        return v;
++    }();
++    return std::find(list.begin(), list.end(), cs_addr) != list.end();
++}
++
++// local: PS4_GNM_SKIP_TARGETS="z:2048x1024,rt:512x256,..." skips draws by render target (padded sizes, as the
++// [gnm-trace] MRT0 / depth target lines print them): rt:WxH = color target 0 of that size; z:WxH = depth-only
++// draws (no color target) into a depth target of that size.
++bool UserSkipsTarget(const RenderState& rs) {
++    struct Rule { bool z; uint32_t w, h; uint64_t addr; };
++    static const std::vector<Rule> rules = [] {
++        std::vector<Rule> v;
++        const char* e = getenv("PS4_GNM_SKIP_TARGETS");
++        for (const char* c = e ? e : ""; *c;) {
++            while (*c == ',' || *c == ' ') c++;
++            if (!*c) break;
++            bool z = false;
++            if (!strncasecmp(c, "z:", 2)) { z = true; c += 2; }
++            else if (!strncasecmp(c, "rt:", 3)) c += 3;
++            unsigned w = 0, h = 0;
++            int used = 0;
++            if (!z && c[0] == '0' && (c[1] == 'x' || c[1] == 'X')) { // rt:0xADDR: color target 0 at that address
++                char* end = nullptr;
++                const uint64_t a = strtoull(c, &end, 16);
++                v.push_back({false, 0, 0, a});
++                fprintf(stderr, "[gnm-draw] PS4_GNM_SKIP_TARGETS: skipping draws into the color target at 0x%llx\n",
++                        (unsigned long long)a);
++                c = end;
++                continue;
++            }
++            if (sscanf(c, "%ux%u%n", &w, &h, &used) != 2) break;
++            v.push_back({z, w, h, 0});
++            fprintf(stderr, "[gnm-draw] PS4_GNM_SKIP_TARGETS: skipping %s %ux%u\n",
++                    z ? "depth-only draws into depth targets" : "draws into color targets", w, h);
++            c += used;
++        }
++        return v;
++    }();
++    if (rules.empty()) return false;
++    bool any_color = false;
++    for (int i = 0; i < 8; ++i) any_color |= rs.color[i].bound && rs.color[i].enabled;
++    const ColorTarget& c0 = rs.color[0];
++    for (const Rule& ru : rules) {
++        if (ru.z) {
++            if (!any_color && rs.depth.z_format != ZFormat::Invalid && rs.depth.pitch == ru.w && rs.depth.height == ru.h)
++                return true;
++        } else if (ru.addr) {
++            if (c0.bound && c0.address == ru.addr) return true;
++        } else if (c0.bound && c0.pitch == ru.w && c0.height == ru.h) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ } // namespace
+ 
+ // =====================================================================================
+@@ -14163,6 +14319,7 @@
+     if (S.hung) return;
+     cap::EncodeScope cap_scope;
+     DrainAsyncPsos();
++    if (PresetSkipsDraw(r.vs, r.ps, r.ps_addr, r.rs.color[0]) || UserSkipsDraw(r.vs_addr, r.ps_addr) || UserSkipsTarget(r.rs)) return;
+     if (r.stage_mode != 0) {
+         if (r.stage_mode == 1) {
+             EncodeTessDraw(r);
+@@ -14981,15 +15138,34 @@
+             }
+             LogWork(wr);
+         }
++        // local: with PS4_RENDER_SCALE set, log every 5 s which sizes the 3D picture is drawn at
++        static const bool log_sizes = getenv("PS4_RENDER_SCALE") != nullptr;
++        if (log_sizes && key.depth && key.color[0] && vp.width >= 640 && vp.height >= 360) {
++            static std::mutex sm;
++            static std::map<std::pair<int, int>, uint64_t> sizes;
++            static auto since = std::chrono::steady_clock::now();
++            std::lock_guard<std::mutex> lk(sm);
++            sizes[{(int)(vp.width + 0.5), (int)(vp.height + 0.5)}]++;
++            const auto now = std::chrono::steady_clock::now();
++            if (now - since >= std::chrono::seconds(5)) {
++                std::string s;
++                for (const auto& e : sizes)
++                    s += " " + std::to_string(e.first.first) + "x" + std::to_string(e.first.second) + ":" + std::to_string(e.second);
++                fprintf(stderr, "[render-size] 3D draws per size, 5 s:%s\n", s.c_str());
++                sizes.clear();
++                since = now;
++            }
++        }
+         if (trace)
+             snprintf(desc, sizeof(desc),
+-                     "%s VS=0x%llx PS=0x%llx prim=%s n=%u inst=%u rt0=%s 0x%llx %ux%u depth=%s vp=(%.0f,%.0f %.0fx%.0f) sc=(%lu,%lu %lux%lu)%s%s",
++                     "%s VS=0x%llx PS=0x%llx prim=%s n=%u inst=%u rt0=%s 0x%llx %ux%u depth=%s vp=(%.0f,%.0f %.0fx%.0f) sc=(%lu,%lu %lux%lu)%s%s vsh=%08llx psh=%08llx",
+                      args.name, (unsigned long long)vs_addr, (unsigned long long)ps_addr, NameOf(rs.raster.prim),
+                      args.count, inst, key.color[0] ? "yes" : "no", (unsigned long long)rs.color[0].address,
+                      key.color[0] ? (uint32_t)key.color[0].width : 0, key.color[0] ? (uint32_t)key.color[0].height : 0,
+                      key.depth ? "yes" : "no", vp.originX, vp.originY, vp.width, vp.height,
+                      (unsigned long)sc.x, (unsigned long)sc.y, (unsigned long)sc.width, (unsigned long)sc.height,
+-                     clr.any() ? " CLEAR" : "", rs.raster.clip_disabled ? " clipdis" : "");
++                     clr.any() ? " CLEAR" : "", rs.raster.clip_disabled ? " clipdis" : "",
++                     (unsigned long long)(vs ? vs->info.pgm_hash : 0), (unsigned long long)(ps ? ps->info.pgm_hash : 0));
+         static const bool dump_draws = getenv("PS4_GNM_DUMP_DRAWS") != nullptr;
+         static const uint64_t dump_rt = getenv("PS4_GNM_DUMP_DRAWS_RT") ? strtoull(getenv("PS4_GNM_DUMP_DRAWS_RT"), nullptr, 0) : 0;
+         if (dump_draws && key.color[0] && (!dump_rt || dump_rt == rs.color[0].address)) {
+@@ -16340,6 +16516,7 @@
+     const RegSnap& regs = r.regs;
+     const gcn_runtime_info& rt = r.rt;
+     const uint64_t addr = r.addr;
++    if (UserSkipsDispatch(addr) || UserHalfRateSkips(addr)) return;
+     Shader* const cs = r.cs;
+     const uint32_t dim_x = r.dim_x, dim_y = r.dim_y, dim_z = r.dim_z;
+     const uint64_t indirect_addr = r.indirect_addr;
+@@ -17275,6 +17452,16 @@
+         static uint64_t presents = 0; // from GPU targets: the frame number of captures and idle tracking
+         cap::EndFrame();
+         S.present_idx = presents + 1;
++        {
++            // local: PS4_TRACE_ON_REPORT=1, or a preset without the crowd, has the report key (F12) trace every draw of the next frame
++            if (g_ps4_trace_request) {
++                g_ps4_trace_request = 0;
++                S.trace_by_present = true;
++                S.trace_start = S.present_idx;
++                S.trace_count = 1;
++                fprintf(stderr, "[gnm-trace] report key: tracing present %llu\n", (unsigned long long)S.present_idx);
++            }
++        }
+         DumpTargets(++presents);
+         PresentStats([&](char* b, size_t n) {
+             snprintf(b, n, "GPU target 0x%llx (%lux%lu fmt %lu)", (unsigned long long)addr, (unsigned long)src.width,
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_library_store.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_library_store.mm
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_library_store.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_library_store.mm
+@@ -427,7 +427,12 @@
+     char os[64] = {0};
+     size_t osn = sizeof(os) - 1;
+     if (sysctlbyname("kern.osversion", os, &osn, nullptr, 0) != 0) os[0] = 0;
+-    const std::string root = title_dir + "/mlib";
++    // local: the fast math switch has its own store, so switching does not delete the other one
++    std::string root = title_dir + "/mlib";
++    if (@available(macOS 15.0, *)) {
++        if (options.mathMode == MTLMathModeRelaxed) root += "-relaxed";
++        if (!options.enableLogging) root += "-quiet"; // shaders without the loop guard's log message
++    }
+     const std::string tag = OptionsTag(options);
+     const std::string config = ConfigName(tag.c_str(), os, dev.name.UTF8String ? dev.name.UTF8String : "");
+     G.dir = root + "/" + config;
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
+@@ -21,6 +21,8 @@
+ #endif
+ #include "ps4_gnm_resources.h"
+ #include "ps4_hitch.h"
++
++extern "C" int ps4_host_setting_compress(void); // local speed switch (settings window)
+ 
+ #include <math.h>
+ #include <string.h>
+@@ -3857,11 +3859,20 @@
+         return 0;
+     }
+ }
++
++static MTLPixelFormat SrgbTwinFormat(MTLPixelFormat f);
+ 
+ bool GnmViewFormatOk(id<MTLTexture> t, MTLPixelFormat view_fmt) {
+     if (!t) return false;
+     const MTLPixelFormat base = t.pixelFormat;
+     if (base == view_fmt) return true;
++    // local: with the compression switch a target may lack the view usage (UpgradeEntryUsageLocked adds it)
++    if (ps4_host_setting_compress() && !(t.usage & MTLTextureUsagePixelFormatView) && SrgbTwinFormat(base) != view_fmt) {
++        static std::atomic<uint32_t> lacking{0};
++        if (++lacking <= 20) fprintf(stderr, "[gnm-view] compression: no view of format %u as %u (%lux%lu)\n", (unsigned)base,
++                                     (unsigned)view_fmt, (unsigned long)t.width, (unsigned long)t.height);
++        return false;
++    }
+     const uint32_t a = ColorFormatBits(base), b = ColorFormatBits(view_fmt);
+     if (!a || !b || a == b) return true; // unknown pairs: unchanged behaviour
+     static std::atomic<uint32_t> refused{0};
+@@ -3921,7 +3932,8 @@
+     td.arrayLength = e->tex.arrayLength;
+     td.sampleCount = e->tex.sampleCount;
+     td.storageMode = e->tex.storageMode;
+-    td.usage = has | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView | needed;
++    td.usage = ps4_host_setting_compress() ? (has | needed) // local: only what is needed, so it can stay compressed
++                                           : (has | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView | needed);
+     id<MTLTexture> t = NewTextureLocked(td);
+     if (!t) return false;
+     const MTLSize sz = MTLSizeMake(e->tex.width, e->tex.height, e->tex.depth);
+@@ -4582,6 +4594,8 @@
+                    ? (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView)
+                    : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                       MTLTextureUsagePixelFormatView);
++    // local: without the view usage Metal can keep the target losslessly compressed; a view adds it later
++    if (large_gpu_rt && ps4_host_setting_compress()) td.usage &= ~(MTLTextureUsage)MTLTextureUsagePixelFormatView;
+     td.storageMode = large_gpu_rt ? MTLStorageModePrivate : SharedOrManaged(device_);
+     e->tex = NewTextureLocked(td);
+     if (!e->tex) {
+diff --git a/pkg/runtime/modules/libSceSystemService/ps4_settings.m b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings.m
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
+@@ -88,13 +88,19 @@
+ 
+ // The stored choice, and the values in use: environment variables override the choice, and a
+ // changed language or Pro mode is in use after a restart.
+-static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0, .swap_face = 0, .nextgame = 1};
++static Ps4SettingsFile g_stored = {.lang = -1, .pro = 1, .upscale = 0, .hud = 1, .vibration = 0, .swap_face = 0, .nextgame = 1, .custom = {-1, -1, -1}};
++static atomic_int g_gfx; // local: PS4_GFX_* bits in use; crowd, lights and resolution change at once, the rest at startup
++static int g_gfx_locked; // local: the bits the environment sets
++static int g_quiet, g_halfrate; // local: test switches, environment only
++#define GFX_LIVE (PS4_GFX_NO_CROWD | PS4_GFX_NO_LIGHTS | PS4_GFX_RES)
++static atomic_int g_fill; // local: changes at once
++static int g_mailbox; // local: present mode mailbox in use
+ static int g_lang, g_pro, g_metal; // g_metal: the renderer in use (3 or 4, 0 default)
+ static atomic_int g_upscale;
+ static atomic_int g_sharpen; // 0 off .. 3 high // 0 native, 1 window size, 2 1440p, 3 4K (MetalFX)
+ static atomic_bool g_hud, g_vibration, g_swap_face, g_nextgame;
+ static bool g_settings_ready;
+-static struct { bool lang, pro, upscale, hud, vibration, swap_face, metal, sharpen, nextgame; } g_locked; // set by the environment
++static struct { bool lang, pro, upscale, hud, vibration, swap_face, metal, sharpen, nextgame, mailbox, preset, fill; } g_locked; // set by the environment
+ 
+ static bool is_nhl24(void) {
+     char key[256];
+@@ -147,9 +153,179 @@
+ @property(nonatomic) NSPopUpButton *metal; // tags 3 and 4
+ @property(nonatomic) NSPopUpButton *sharpen; // tags 0..3
+ @property(nonatomic) NSButton *pro, *upscale, *hud, *vibration, *swap_face, *nextgame, *remember;
++@property(nonatomic) NSPopUpButton *fill; // local: tags 0..2
++@property(nonatomic) NSPopUpButton *mailbox; // local: tags 0 (default) and 1
++@property(nonatomic) NSPopUpButton *preset;  // local: tags PS4_PRESET_*
++@property(nonatomic) NSArray<NSPopUpButton *> *gfx; // local: one per PS4_GFX_* bit, in order; tags 0 (Normal) and 1 (Lofi); the last, the resolution, has two bits
++@property(nonatomic) NSButton *saveAs; // local
++- (void)fillCustom:(const Ps4SettingsFile *)s;
++- (int)customAt:(int)i;
++- (NSString *)nameAt:(int)i; // as typed, empty for none
++- (NSString *)titleAt:(int)i; // as shown
+ @end
+ 
+-@implementation PS4SettingsForm
++static void begin_sheet(NSAlert *alert, NSWindow *window, void (^done)(NSModalResponse));
++
++// The tag of option i for these PS4_GFX_* bits: 0 or 1, and for the resolution 0 full, 1 720p, 2 810p.
++static int gfx_tag(int bits, int i) { return i == 5 ? (bits & PS4_GFX_RES) / PS4_GFX_RES_720 : bits >> i & 1; }
++
++// The bits of a built-in preset.
++static int builtin_bits(int preset) {
++    return preset == PS4_PRESET_LOFI ? PS4_GFX_LOFI : preset == PS4_PRESET_BALANCED ? PS4_GFX_BALANCED : 0;
++}
++
++@implementation PS4SettingsForm {
++    int _custom[PS4_CUSTOM_COUNT];
++    int _kept[PS4_CUSTOM_COUNT]; // as they were when the window opened or when last saved with Save As
++    NSString *_names[PS4_CUSTOM_COUNT];
++    int _builtin; // the built-in preset shown before an option was changed
++    NSAlert *_ask; // the Save As window
++    NSPopUpButton *_slot;
++    NSTextField *_name;
++}
++
++- (int)customAt:(int)i { return _custom[i]; }
++- (NSString *)nameAt:(int)i { return _names[i]; }
++- (NSString *)titleAt:(int)i { return _names[i].length ? _names[i] : [NSString stringWithFormat:@"Custom %d", i + 1]; }
++
++- (void)titles {
++    for (int i = 0; i < PS4_CUSTOM_COUNT; i++) {
++        NSMenuItem *it = [self.preset itemAtIndex:[self.preset indexOfItemWithTag:PS4_PRESET_CUSTOM1 + i]];
++        it.title = _custom[i] < 0 ? [NSString stringWithFormat:@"Custom %d (empty)", i + 1] : [self titleAt:i];
++    }
++}
++
++- (void)fillCustom:(const Ps4SettingsFile *)s {
++    memcpy(_custom, s->custom, sizeof(_custom));
++    memcpy(_kept, s->custom, sizeof(_kept));
++    for (int i = 0; i < PS4_CUSTOM_COUNT; i++) _names[i] = @(s->name[i]) ?: @"";
++    _builtin = ps4_settings_custom_index(s->preset) < 0 ? s->preset : PS4_PRESET_NORMAL;
++    [self titles];
++}
++
++- (int)bits {
++    int b = 0;
++    for (NSUInteger i = 0; i < self.gfx.count; i++) b |= (int)self.gfx[i].selectedTag << i;
++    return b;
++}
++
++- (void)showBits:(int)b {
++    for (NSUInteger i = 0; i < self.gfx.count; i++) [self.gfx[i] selectItemWithTag:gfx_tag(b, (int)i)];
++}
++
++// A preset was picked: the options show it. An empty custom one starts from what is shown.
++- (void)presetPicked:(id)sender {
++    (void)sender;
++    const int p = (int)self.preset.selectedTag, i = ps4_settings_custom_index(p);
++    if (i < 0) {
++        _builtin = p;
++        [self showBits:builtin_bits(p)];
++        return;
++    }
++    if (_custom[i] < 0) _custom[i] = [self bits];
++    [self titles];
++    [self showBits:_custom[i]];
++}
++
++// An option was changed: it belongs to the chosen custom preset. From a built-in preset the change goes to the first
++// empty custom preset. When none is empty, the user picks the one to replace.
++- (void)optionPicked:(id)sender {
++    (void)sender;
++    int i = ps4_settings_custom_index((int)self.preset.selectedTag);
++    if (i < 0) {
++        if ([self bits] == builtin_bits(_builtin)) return; // the same choice again
++        for (i = 0; i < PS4_CUSTOM_COUNT && _custom[i] >= 0;) i++;
++        if (i == PS4_CUSTOM_COUNT) {
++            [self askWhere:YES];
++            return;
++        }
++        _names[i] = @"";
++        [self.preset selectItemWithTag:PS4_PRESET_CUSTOM1 + i];
++    }
++    _custom[i] = [self bits];
++    [self titles];
++}
++
++// Keeps the options shown as custom preset i. Changes made on the way there leave the preset they were made in as it was.
++- (void)keepIn:(int)i name:(NSString *)name {
++    const int b = [self bits], from = ps4_settings_custom_index((int)self.preset.selectedTag);
++    if (from >= 0 && from != i) _custom[from] = _kept[from];
++    char clean[PS4_CUSTOM_NAME_MAX];
++    ps4_settings_set_name(clean, name.UTF8String ?: "");
++    _names[i] = @(clean) ?: @"";
++    _custom[i] = _kept[i] = b;
++    [self titles];
++    [self.preset selectItemWithTag:PS4_PRESET_CUSTOM1 + i];
++}
++
++// The place Save As offers first: the chosen custom preset's own when it is new, else the first empty one.
++- (int)offered {
++    const int from = ps4_settings_custom_index((int)self.preset.selectedTag);
++    if (from >= 0 && _kept[from] < 0) return from;
++    for (int i = 0; i < PS4_CUSTOM_COUNT; i++)
++        if (_custom[i] < 0) return i;
++    return from >= 0 ? from : 0;
++}
++
++- (void)slotPicked:(id)sender {
++    const int i = (int)_slot.selectedTag;
++    const bool used = _kept[i] >= 0;
++    if (sender || !_name.stringValue.length) _name.stringValue = _names[i];
++    _name.placeholderString = [NSString stringWithFormat:@"Custom %d", i + 1];
++    _ask.informativeText = used ? [NSString stringWithFormat:@"This replaces “%@”.", [self titleAt:i]] : @"This place is empty.";
++    _ask.buttons[0].title = used ? @"Replace" : @"Save";
++}
++
++- (void)makeAsk {
++    _ask = [[NSAlert alloc] init];
++    _ask.messageText = @"Save these graphics options as";
++    _slot = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    _slot.autoenablesItems = NO;
++    for (int i = 0; i < PS4_CUSTOM_COUNT; i++) {
++        NSString *t = [NSString stringWithFormat:@"Custom %d", i + 1];
++        if (_kept[i] < 0) t = [t stringByAppendingString:@" (empty)"];
++        else if (_names[i].length) t = [t stringByAppendingFormat:@": %@", _names[i]];
++        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:t action:nil keyEquivalent:@""];
++        it.tag = i;
++        [_slot.menu addItem:it];
++    }
++    [_slot selectItemWithTag:[self offered]];
++    _slot.target = self;
++    _slot.action = @selector(slotPicked:);
++    _slot.accessibilityLabel = @"Place:";
++    _name = [[NSTextField alloc] initWithFrame:NSZeroRect];
++    _name.accessibilityLabel = @"Name:";
++    [_name.widthAnchor constraintEqualToConstant:200].active = YES;
++    NSGridView *grid = [NSGridView gridViewWithViews:@[
++        @[ [NSTextField labelWithString:@"Place:"], _slot ], @[ [NSTextField labelWithString:@"Name:"], _name ]
++    ]];
++    grid.rowAlignment = NSGridRowAlignmentFirstBaseline;
++    grid.rowSpacing = 8;
++    grid.columnSpacing = 8;
++    [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
++    const NSSize size = grid.fittingSize;
++    grid.frame = NSMakeRect(0, 0, size.width, size.height);
++    _ask.accessoryView = grid;
++    [_ask addButtonWithTitle:@"Save"];
++    [_ask addButtonWithTitle:text(ST_CANCEL)].keyEquivalent = @"\033";
++    [self slotPicked:nil];
++    _ask.window.initialFirstResponder = _name;
++}
++
++// back: the window opened because there was no empty place, so Cancel takes the changed option back.
++- (void)askWhere:(BOOL)back {
++    [self makeAsk];
++    begin_sheet(_ask, self.alert.window, ^(NSModalResponse r) {
++        if (r == NSAlertFirstButtonReturn) [self keepIn:(int)self->_slot.selectedTag name:self->_name.stringValue];
++        else if (back) [self showBits:builtin_bits(self->_builtin)];
++        self->_ask = nil;
++    });
++}
++
++- (void)saveAsPicked:(id)sender {
++    (void)sender;
++    [self askWhere:NO];
++}
+ @end
+ 
+ static NSButton *checkbox(Ps4SettingsText id, bool on, bool locked) {
+@@ -157,8 +333,91 @@
+     b.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+     b.enabled = !locked;
+     return b;
++}
++
++// local: a pull-down of two choices, the default first (tag 0), then the other (tag 1).
++static NSPopUpButton *choice(NSString *label, NSString *def, NSString *alt, bool on, bool locked) {
++    NSPopUpButton *b = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    b.autoenablesItems = NO;
++    [b addItemWithTitle:def];
++    b.lastItem.tag = 0;
++    [b addItemWithTitle:alt];
++    b.lastItem.tag = 1;
++    [b selectItemWithTag:on ? 1 : 0];
++    b.enabled = !locked;
++    b.accessibilityLabel = label;
++    return b;
++}
++
++// local: hover texts (English only). A label shows the text of the control it names.
++static void set_tips(PS4SettingsForm *f) {
++    f.lang.toolTip = @"The console language the game sees. Changes after a restart.";
++    f.res.toolTip = @"Enlarges the finished picture with MetalFX so it looks sharper on a big or Retina screen. "
++                     "This works on the finished 1080p picture, so it does not add fps and costs a little GPU time.";
++    f.fill.toolTip = @"The game's picture is wider than a MacBook screen.\n\n"
++                      "• Black bars: the whole picture.\n"
++                      "• Crop: zooms in and cuts a little off the left and right. Scores or menus at the edge may be cut.\n"
++                      "• Stretch: nothing is cut, but everything looks slightly taller.\n\n"
++                      "Applies at once.";
++    f.sharpen.toolTip = @"Makes edges crisper. Too much can look grainy. Costs a little GPU time. Applies at once.";
++    f.metal.toolTip = @"The Apple graphics system the game is drawn with. Metal 3 is the default. Try Metal 4 only if "
++                       "Metal 3 gives you trouble. Changes after a restart.";
++    f.pro.toolTip = @"Tells the game it runs on a PS4 Pro. Some of the Lofi shortcuts are made for this being off. "
++                     "Changes after a restart. Grayed out when the Lofi launcher sets it.";
++    f.hud.toolTip = @"Shows frames per second in the top left corner. Applies at once.";
++    f.vibration.toolTip = @"Lets the game rumble your controller. Applies at once.";
++    f.swap_face.toolTip = @"Swaps A with B and X with Y, for controllers with the buttons laid out the other way around. "
++                           "Applies at once.";
++    f.nextgame.toolTip = @"Play Now suggests your favorite team's next real game, and the main menu shows upcoming NHL "
++                          "games. Uses the internet to get the schedule.";
++    f.mailbox.toolTip = @"Vsync: never draws more frames than your screen can show (60 a second on a 60 Hz screen). Cooler and "
++                         "steady.\n\n"
++                         "Mailbox: no limit. Controls may feel slightly quicker, but extra frames are thrown away and the Mac "
++                         "runs hotter.\n\n"
++                         "Changes after a restart.";
++    f.preset.toolTip = @"Sets all the options in this group at once.\n\n"
++                        "• Normal: the game as it is.\n"
++                        "• Balanced: most of the fps of Lofi with a sharper picture (810p).\n"
++                        "• Lofi: everything that helps fps (720p).\n"
++                        "• Custom: your own setups. Pick one and change the options below; changes are kept in it.\n\n"
++                        "Changing an option while on Normal, Balanced or Lofi starts a new custom setup.";
++    f.saveAs.toolTip = @"Keeps the options below as one of your three custom setups, with a name you choose. Also renames a "
++                        "setup: pick its own place. Saved when you click OK in Settings.";
++    NSArray<NSString *> *tips = @[
++        @"Off leaves the stands empty: no fans, near or far. Some arena staff may disappear too. Applies at once.",
++        @"Off removes the pregame spotlights and two small effects that are hard to notice. Applies at once.",
++        @"Simple leaves out the bright reflections in the ice, which you mostly see in replays. Changes after a restart.",
++        @"Fast lets the graphics chip take shortcuts in its calculations, which can raise fps. The first launch after "
++         "switching may stutter while shaders are rebuilt.\n\n"
++         "If you see sparkles, black spots or wrong colors, go back to Exact. Changes after a restart.",
++        @"Packs the images the graphics chip works on into less memory traffic, which may raise fps. Nothing is lost, so the "
++         "picture should look the same.\n\n"
++         "If surfaces go missing or turn black, turn it off. Changes after a restart.",
++        @"How many pixels the game draws its 3D picture with, before it is enlarged to 1080p. This is the biggest help for "
++         "fps. Menus and scores stay sharp.\n\n"
++         "• Full: up to 1920×1080.\n"
++         "• 810p: a little softer.\n"
++         "• 720p: clearly softer, most fps.\n\n"
++         "Applies at once.",
++    ];
++    for (NSUInteger i = 0; i < f.gfx.count; i++) f.gfx[i].toolTip = tips[i];
++    f.remember.toolTip = @"Keeps these choices for the next launch. With this off, they last until you quit, and settings that "
++                          "need a restart do not change.";
+ }
+ 
++// local: rows of the settings grid: a label and its control, a control on its own, or a heading.
++static NSArray<NSView *> *row(NSString *label, NSView *control) {
++    NSView *l = label ? [NSTextField labelWithString:label] : NSGridCell.emptyContentView;
++    if (label) l.toolTip = control.toolTip;
++    return @[ l, control ];
++}
++
++static NSArray<NSView *> *heading(NSString *title) {
++    NSTextField *l = [NSTextField labelWithString:title];
++    l.font = [NSFont boldSystemFontOfSize:NSFont.systemFontSize];
++    return @[ l, NSGridCell.emptyContentView ];
++}
++
+ // The settings window showing s; in_game adds what only applies while the game runs.
+ static PS4SettingsForm *make_form(const Ps4SettingsFile *s, bool in_game) {
+     PS4SettingsForm *f = [[PS4SettingsForm alloc] init];
+@@ -220,25 +479,118 @@
+     for (NSMenuItem *it in f.res.itemArray) it.enabled = YES;
+     f.res.enabled = !g_locked.upscale;
+     f.res.accessibilityLabel = text(ST_RESOLUTION);
++    f.fill = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    f.fill.autoenablesItems = NO;
++    {
++        const Ps4SettingsText names[3] = {ST_FILL_BARS, ST_FILL_CROP, ST_FILL_STRETCH};
++        for (int i = 0; i < 3; i++) {
++            [f.fill addItemWithTitle:text(names[i])];
++            f.fill.lastItem.tag = i;
++        }
++    }
++    [f.fill selectItemWithTag:s->fill >= 0 && s->fill <= 2 ? s->fill : 0];
++    f.fill.enabled = !g_locked.fill;
++    f.fill.accessibilityLabel = text(ST_FILL);
+     f.hud = checkbox(ST_HUD, s->hud, g_locked.hud);
+     f.vibration = checkbox(ST_VIBRATION, s->vibration, g_locked.vibration);
+     f.swap_face = checkbox(ST_SWAP_FACE, s->swap_face, g_locked.swap_face);
+     f.nextgame = checkbox(ST_NEXTGAME, s->nextgame, g_locked.nextgame);
++    f.mailbox = choice(@"Frame sync:", @"Vsync, up to 60 fps (default)", @"Mailbox: no limit", s->mailbox, g_locked.mailbox);
+     f.remember = checkbox(ST_REMEMBER, true, false);
+-    NSStackView *stack = [NSStackView stackViewWithViews:@[
+-        [NSTextField labelWithString:text(ST_LANGUAGE)], f.lang, [NSTextField labelWithString:text(ST_RESOLUTION)], f.res,
+-        [NSTextField labelWithString:text(ST_SHARPEN)], f.sharpen,
+-        [NSTextField labelWithString:text(ST_RENDERER)], f.metal, f.pro, f.hud, f.vibration, f.swap_face, f.remember
+-    ]];
+-    if (is_nhl24()) [stack insertArrangedSubview:f.nextgame atIndex:[stack.arrangedSubviews indexOfObject:f.remember]];
++
++    f.preset = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    f.preset.autoenablesItems = NO;
++    [f.preset addItemWithTitle:@"Normal (default)"];
++    f.preset.lastItem.tag = PS4_PRESET_NORMAL;
++    [f.preset addItemWithTitle:@"Balanced: 810p"];
++    f.preset.lastItem.tag = PS4_PRESET_BALANCED;
++    [f.preset addItemWithTitle:@"Lofi: 720p, most fps"];
++    f.preset.lastItem.tag = PS4_PRESET_LOFI;
++    [f.preset.menu addItem:NSMenuItem.separatorItem];
++    f.preset.lastItem.tag = -1;
++    for (int i = 0; i < PS4_CUSTOM_COUNT; i++) {
++        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
++        it.tag = PS4_PRESET_CUSTOM1 + i;
++        [f.preset.menu addItem:it];
++    }
++    [f fillCustom:s];
++    [f.preset selectItemWithTag:s->preset];
++    f.preset.accessibilityLabel = @"Graphics preset:";
++    f.preset.enabled = !g_locked.preset;
++    f.preset.target = f;
++    f.preset.action = @selector(presetPicked:);
++    f.saveAs = [NSButton buttonWithTitle:@"Save As…" target:f action:@selector(saveAsPicked:)];
++    f.saveAs.enabled = !g_locked.preset;
++    NSString *const names[5][3] = {
++        {@"Crowd:", @"On (default)", @"Off"},
++        {@"Light show and small effects:", @"On (default)", @"Off"},
++        {@"Ice reflections:", @"Full (default)", @"Simple"},
++        {@"Shader math:", @"Exact (default)", @"Fast"},
++        {@"Image compression:", @"Off (default)", @"On"},
++    };
++    const int bits = (ps4_settings_graphics(s) & ~g_gfx_locked) | (atomic_load(&g_gfx) & g_gfx_locked);
++    NSMutableArray<NSPopUpButton *> *gfx = [NSMutableArray array];
++    for (int i = 0; i < 5; i++) {
++        NSPopUpButton *b = choice(names[i][0], names[i][1], names[i][2], bits >> i & 1, g_locked.preset || (g_gfx_locked >> i & 1));
++        b.target = f;
++        b.action = @selector(optionPicked:);
++        [gfx addObject:b];
++    }
++    NSPopUpButton *game_res = choice(@"Game resolution:", @"Full (default)", @"720p: most fps", false, g_locked.preset || (g_gfx_locked & PS4_GFX_RES));
++    [game_res insertItemWithTitle:@"810p" atIndex:1];
++    [game_res itemAtIndex:1].tag = 2;
++    [game_res selectItemWithTag:gfx_tag(bits, 5)];
++    game_res.target = f;
++    game_res.action = @selector(optionPicked:);
++    [gfx addObject:game_res];
++    f.gfx = gfx;
++    set_tips(f);
++
++    NSMutableArray<NSArray<NSView *> *> *rows = [NSMutableArray array];
++    [rows addObject:row(text(ST_LANGUAGE), f.lang)];
++    NSMutableIndexSet *heads = [NSMutableIndexSet indexSet];
++    [heads addIndex:rows.count];
++    [rows addObject:heading(@"Graphics")];
++    NSStackView *preset = [NSStackView stackViewWithViews:@[ f.preset, f.saveAs ]];
++    preset.alignment = NSLayoutAttributeFirstBaseline;
++    preset.toolTip = f.preset.toolTip;
++    [rows addObject:row(@"Preset:", preset)];
++    if (is_nhl24()) [rows addObject:row(@"Game resolution:", f.gfx[5])];
++    for (int i = is_nhl24() ? 0 : 3; i < 5; i++) [rows addObject:row(names[i][0], f.gfx[i])];
++    [heads addIndex:rows.count];
++    [rows addObject:heading(@"Display")];
++    [rows addObject:row(text(ST_FILL), f.fill)];
++    [rows addObject:row(text(ST_RESOLUTION), f.res)];
++    [rows addObject:row(text(ST_SHARPEN), f.sharpen)];
++    [rows addObject:row(@"Frame sync:", f.mailbox)];
++    [rows addObject:row(text(ST_RENDERER), f.metal)];
++    [rows addObject:row(nil, f.pro)];
++    [rows addObject:row(nil, f.hud)];
++    [heads addIndex:rows.count];
++    [rows addObject:heading(@"Game")];
++    [rows addObject:row(nil, f.vibration)];
++    [rows addObject:row(nil, f.swap_face)];
++    if (is_nhl24()) [rows addObject:row(nil, f.nextgame)];
++    NSGridView *grid = [NSGridView gridViewWithViews:rows];
++    grid.rowAlignment = NSGridRowAlignmentFirstBaseline;
++    grid.rowSpacing = 6;
++    grid.columnSpacing = 8;
++    [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
++    [heads enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) {
++        (void)stop;
++        [grid cellAtColumnIndex:0 rowIndex:(NSInteger)i].xPlacement = NSGridCellPlacementLeading;
++        [grid rowAtIndex:(NSInteger)i].topPadding = 8;
++    }];
++    NSStackView *stack = [NSStackView stackViewWithViews:@[ grid, f.remember ]];
+     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+     stack.alignment = NSLayoutAttributeLeading;
+-    stack.spacing = 8;
++    stack.spacing = 14;
+     if (ps4_host_ui_language() == PS4_LANG_ARABIC) {
+         stack.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionRightToLeft;
+-        for (NSView *v in stack.arrangedSubviews) {
+-            v.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionRightToLeft;
+-        }
++        grid.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionRightToLeft;
++        for (NSArray<NSView *> *r in rows)
++            for (NSView *v in r)
++                if (v != NSGridCell.emptyContentView) v.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionRightToLeft;
+     }
+     const NSSize size = stack.fittingSize;
+     stack.frame = NSMakeRect(0, 0, MAX(size.width, 300), size.height);
+@@ -261,6 +613,15 @@
+     if (!g_locked.hud) s->hud = f.hud.state == NSControlStateValueOn;
+     if (!g_locked.vibration) s->vibration = f.vibration.state == NSControlStateValueOn;
+     if (!g_locked.swap_face) s->swap_face = f.swap_face.state == NSControlStateValueOn;
++    if (!g_locked.preset) {
++        s->preset = (int)f.preset.selectedTag;
++        for (int i = 0; i < PS4_CUSTOM_COUNT; i++) {
++            s->custom[i] = [f customAt:i];
++            ps4_settings_set_name(s->name[i], [f nameAt:i].UTF8String ?: "");
++        }
++    }
++    if (!g_locked.fill) s->fill = (int)f.fill.selectedTag;
++    if (!g_locked.mailbox) s->mailbox = (int)f.mailbox.selectedTag;
+     if (!g_locked.nextgame) s->nextgame = f.nextgame.state == NSControlStateValueOn;
+ }
+ 
+@@ -275,6 +636,8 @@
+     if (g_locked.hud) s.hud = atomic_load(&g_hud);
+     if (g_locked.vibration) s.vibration = atomic_load(&g_vibration);
+     if (g_locked.swap_face) s.swap_face = atomic_load(&g_swap_face);
++    if (g_locked.fill) s.fill = atomic_load(&g_fill);
++    if (g_locked.mailbox) s.mailbox = g_mailbox;
+     if (g_locked.nextgame) s.nextgame = atomic_load(&g_nextgame);
+     return s;
+ }
+@@ -292,6 +655,11 @@
+     }
+ }
+ 
++// local: crowd, lights, ice and game resolution are addresses and shaders of NHL 24; other games keep them.
++static int gfx_for_game(int bits) {
++    return is_nhl24() ? bits : bits & ~(PS4_GFX_NO_CROWD | PS4_GFX_NO_LIGHTS | PS4_GFX_SIMPLE_ICE | PS4_GFX_RES);
++}
++
+ void ps4_host_settings_init(void) {
+     if (g_settings_ready) return;
+     char dir[1500], key[256], base[256];
+@@ -312,6 +680,34 @@
+     g_locked.swap_face = env_set("PS4_SWAP_FACE");
+     g_locked.nextgame = env_set("PS4_NHL24_NEXTGAME");
+     g_locked.metal = env_set("PS4_GNM_METAL");
++    g_locked.fill = env_set("PS4_FILL"); // 0, 1 crop, 2 stretch
++    if (g_locked.fill) {
++        const int v = atoi(getenv("PS4_FILL"));
++        atomic_store(&g_fill, v >= 0 && v <= 2 ? v : 0);
++    }
++    g_locked.mailbox = env_set("PS4_PRESENT_MODE");
++    // local: PS4_PRESET=normal|balanced|lofi|custom1..3 picks the preset for this run; the older switches set single options
++    if (env_set("PS4_PRESET")) {
++        const char *e = getenv("PS4_PRESET");
++        g_locked.preset = true;
++        s.preset = !strcmp(e, "lofi")                                                      ? PS4_PRESET_LOFI
++                   : !strcmp(e, "balanced")                                                ? PS4_PRESET_BALANCED
++                   : !strncmp(e, "custom", 6) && e[6] >= '1' && e[6] <= '3' && !e[7] ? PS4_PRESET_CUSTOM1 + e[6] - '1'
++                                                                                           : PS4_PRESET_NORMAL;
++    }
++    int gfx_env = 0;
++    static const struct { const char *name; int bit; } kGfxEnv[] = {
++        {"PS4_NHL24_ICE_FIX", PS4_GFX_SIMPLE_ICE}, {"PS4_FAST_MATH", PS4_GFX_FAST_MATH}, {"PS4_GPU_COMPRESS", PS4_GFX_COMPRESS}};
++    for (size_t i = 0; i < sizeof(kGfxEnv) / sizeof(kGfxEnv[0]); i++) {
++        if (!env_set(kGfxEnv[i].name)) continue;
++        g_gfx_locked |= kGfxEnv[i].bit;
++        if (strcmp(getenv(kGfxEnv[i].name), "0") != 0) gfx_env |= kGfxEnv[i].bit;
++    }
++    if (env_set("PS4_RENDER_SCALE")) g_gfx_locked |= PS4_GFX_RES; // ps4_videoout.c uses its value
++    g_halfrate = env_set("PS4_HALF_RATE") && strcmp(getenv("PS4_HALF_RATE"), "0") != 0;
++    g_quiet = env_set("PS4_QUIET_SHADERS") && strcmp(getenv("PS4_QUIET_SHADERS"), "0") != 0;
++    atomic_store(&g_gfx, gfx_env); // shown by the startup window
++    g_mailbox = g_locked.mailbox && !strcasecmp(getenv("PS4_PRESENT_MODE"), "mailbox");
+     g_locked.sharpen = env_set("PS4_SHARPEN");
+     if (g_locked.sharpen) {
+         const int v = atoi(getenv("PS4_SHARPEN"));
+@@ -334,7 +730,8 @@
+     atomic_store(&g_swap_face, g_locked.swap_face && strcmp(getenv("PS4_SWAP_FACE"), "0") != 0);
+     atomic_store(&g_nextgame, g_locked.nextgame && strcmp(getenv("PS4_NHL24_NEXTGAME"), "0") != 0);
+ 
+-    const bool option_held = ([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0;
++    // local: PS4_SHOW_SETTINGS=1 (the Settings button of the 24mac app) shows them before the game starts, like the Option key
++    const bool option_held = ([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0 || (env_set("PS4_SHOW_SETTINGS") && strcmp(getenv("PS4_SHOW_SETTINGS"), "0") != 0);
+     if ((!stored || option_held) && ps4_host_settings_available() && !getenv("PS4_LANG")) {
+         if ([NSThread isMainThread]) {
+             show_startup_dialog(&s);
+@@ -347,6 +744,9 @@
+     g_stored = s;
+     if (!g_locked.lang) g_lang = s.lang;
+     if (!g_locked.pro) g_pro = s.pro;
++    if (!g_locked.fill) atomic_store(&g_fill, s.fill);
++    if (!g_locked.mailbox) g_mailbox = s.mailbox != 0;
++    atomic_store(&g_gfx, gfx_for_game((ps4_settings_graphics(&s) & ~g_gfx_locked) | gfx_env));
+     if (!g_locked.sharpen) atomic_store(&g_sharpen, s.sharpen >= 0 && s.sharpen <= 3 ? s.sharpen : 0);
+     if (!g_locked.metal) g_metal = s.metal == 4 ? 4 : s.metal == 3 ? 3 : 0;
+     if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale >= 0 && s.upscale <= 4 ? s.upscale : 0);
+@@ -357,6 +757,16 @@
+     g_settings_ready = true;
+     ps4_nhl24_nextgame_apply(atomic_load(&g_nextgame));
+     static const char *const kRes[8] = {"off (native)", "to the window size", "to 1440p", "to 4K", "to 1080p", "", "", ""};
++    {
++        static const char *const kPresets[PS4_PRESET_COUNT] = {"normal", "lofi", "custom 1", "custom 2", "custom 3", "balanced"};
++        const int b = atomic_load(&g_gfx);
++        fprintf(stderr, "[ps4-settings] preset %s: game resolution %s, crowd %s, light show %s, ice %s, math %s, compression %s; mailbox %d, "
++                        "half-rate %d, shader logging %d\n",
++                kPresets[s.preset >= 0 && s.preset < PS4_PRESET_COUNT ? s.preset : 0],
++                b & PS4_GFX_RES_720 ? "720p" : b & PS4_GFX_RES_810 ? "810p" : "full", b & PS4_GFX_NO_CROWD ? "off" : "on",
++                b & PS4_GFX_NO_LIGHTS ? "off" : "on", b & PS4_GFX_SIMPLE_ICE ? "simple" : "full",
++                b & PS4_GFX_FAST_MATH ? "fast" : "exact", b & PS4_GFX_COMPRESS ? "on" : "off", g_mailbox, g_halfrate, !g_quiet);
++    }
+     fprintf(stderr, "[ps4-settings] sharpening %d (0 off .. 3 high)\n", atomic_load(&g_sharpen));
+     fprintf(stderr, "[ps4-settings] renderer %s\n", g_metal == 4 ? "Metal 4" : g_metal == 3 ? "Metal 3" : "default");
+     fprintf(stderr, "[ps4-settings] language %d, PS4 Pro mode %s, MetalFX upscaling %s, FPS HUD %s, vibration %s, swap A/B X/Y %s\n",
+@@ -408,6 +818,9 @@
+         Ps4SettingsFile s = g_stored;
+         read_form(f, &s);
+         if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale >= 0 && s.upscale <= 4 ? s.upscale : 0);
++        if (!g_locked.fill) atomic_store(&g_fill, s.fill);
++        const int gfx_new = gfx_for_game((ps4_settings_graphics(&s) & ~g_gfx_locked) | (atomic_load(&g_gfx) & g_gfx_locked));
++        atomic_store(&g_gfx, (atomic_load(&g_gfx) & ~GFX_LIVE) | (gfx_new & GFX_LIVE));
+         if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+         if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
+         if (!g_locked.swap_face) atomic_store(&g_swap_face, s.swap_face != 0);
+@@ -421,6 +834,7 @@
+             s.lang = g_stored.lang;
+             s.pro = g_stored.pro;
+             s.metal = g_stored.metal;
++            s.mailbox = g_stored.mailbox;
+             g_stored = s;
+             closed();
+             return;
+@@ -435,7 +849,8 @@
+         g_stored = s;
+         const int metal_now = g_metal == 4 ? 4 : 3, metal_new = s.metal == 4 ? 4 : 3;
+         if ((!g_locked.lang && s.lang != g_lang) || (!g_locked.pro && s.pro != g_pro) ||
+-            (!g_locked.metal && metal_new != metal_now)) {
++            (!g_locked.metal && metal_new != metal_now) || (!g_locked.mailbox && s.mailbox != g_mailbox) ||
++            gfx_new != atomic_load(&g_gfx)) {
+             ask_restart(window, closed);
+         } else {
+             closed();
+@@ -458,6 +873,41 @@
+     return atomic_load(&g_sharpen);
+ }
+ 
++int ps4_host_setting_graphics(void) {
++    ps4_host_settings_init();
++    return atomic_load(&g_gfx);
++}
++
++int ps4_host_setting_fastmath(void) {
++    ps4_host_settings_init();
++    return (atomic_load(&g_gfx) & PS4_GFX_FAST_MATH) != 0;
++}
++
++int ps4_host_setting_compress(void) {
++    ps4_host_settings_init();
++    return (atomic_load(&g_gfx) & PS4_GFX_COMPRESS) != 0;
++}
++
++int ps4_host_setting_quietshaders(void) {
++    ps4_host_settings_init();
++    return g_quiet;
++}
++
++int ps4_host_setting_halfrate(void) {
++    ps4_host_settings_init();
++    return g_halfrate;
++}
++
++int ps4_host_setting_fill(void) {
++    ps4_host_settings_init();
++    return atomic_load(&g_fill);
++}
++
++int ps4_host_setting_mailbox(void) {
++    ps4_host_settings_init();
++    return g_mailbox;
++}
++
+ int ps4_host_setting_metal(void) {
+     ps4_host_settings_init();
+     return g_metal;
+diff --git a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.c
+@@ -7,16 +7,17 @@
+     "To open this window again, hold Option at launch or press ⌘, in the game.",
+     "Game language:", "PS4 Pro mode", "MetalFX upscaling to the window size", "FPS counter", "Controller vibration", "Remember",
+     "OK", "Cancel",
+-    "The game keeps running. Language and PS4 Pro mode need a restart and only change if “Remember” is on.",
++    "Hover over an option to see what it does. Options that need a restart only change if “Remember” is on.",
+     "Restart required",
+-    "The language or PS4 Pro mode changes after a restart. Unsaved progress will be lost.",
++    "Some of these changes need a restart. Unsaved progress will be lost.",
+     "Restart Now", "Later", "The settings could not be saved.", "The game could not be restarted.",
+     "Settings…", "Quit %@", "Close Window",
+     "Swap A/B and X/Y buttons (Xbox-style controllers)",
+     "Resolution:", "1920×1080 (no upscaling)", "Window size (MetalFX)",
+-    "Renderer (after a restart):", "Metal 3 (default)", "Metal 4",
++    "Renderer:", "Metal 3 (default)", "Metal 4",
+     "Sharpening:", "Off", "Low", "Medium", "High",
+-    "Real NHL schedule (Play Now opponent, games on the main menu)"};
++    "Real NHL schedule (Play Now opponent, games on the main menu)",
++    "Picture size:", "Whole picture, black bars (default)", "Fill screen: crop the sides", "Fill screen: stretch"};
+ 
+ static const char *const kJa[ST_COUNT] = {
+     "設定",
+diff --git a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings_text.h
+@@ -36,6 +36,10 @@
+     ST_SHARPEN_MED,
+     ST_SHARPEN_HIGH,
+     ST_NEXTGAME, // NHL24/24mac Play Now checkbox (English only)
++    ST_FILL, // local: picture size pull-down (English only)
++    ST_FILL_BARS,
++    ST_FILL_CROP,
++    ST_FILL_STRETCH,
+     ST_COUNT
+ } Ps4SettingsText;
+ 
+diff --git a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
+--- a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
++++ b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
+@@ -230,6 +230,7 @@
+         g_metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+         g_metalLayer.framebufferOnly = NO;
+         g_metalLayer.contentsGravity = kCAGravityResizeAspect;
++        g_metalLayer.masksToBounds = YES; // local: "Picture size: crop" draws past the view
+         g_metalLayer.backgroundColor = NSColor.blackColor.CGColor;
+         // The frame holds sRGB values; the tag declares that, so macOS colour-matches the layer to
+         // the panel (P3 on Mac displays). Untagged, the values go to the panel unmatched. The
+@@ -318,6 +319,7 @@
+ // Returns the index of the frame being presented if it is to be saved, else -1.
+ // Set by debug tooling (PS4_PAD_CTL "shot") to save the next presented frame.
+ volatile int g_ps4_screenshot_request;
++volatile int g_ps4_trace_request; // local: F12 traces the next frame (PS4_TRACE_ON_REPORT=1, or the crowd is hidden)
+ 
+ // Called once per flip, in flip order, from the renderer (for presented, held and dropped
+ // frames) and from the CPU present paths: the counter and the debug request are atomic.
+@@ -1037,6 +1039,34 @@
+     return v == 1;
+ }
+ 
++// local: the "Picture size" setting. The window server scales the layer, so filling the window costs the
++// game no GPU time. g_crop_x/y: the part of the frame cut off at each side, in 1/10000 (the FPS counter
++// moves in by that much).
++static atomic_int g_crop_x, g_crop_y;
++static void apply_fill_main(int fill, double fw, double fh) {
++    NSString *g = fill == 1 ? kCAGravityResizeAspectFill : fill == 2 ? kCAGravityResize : kCAGravityResizeAspect;
++    if (![g_metalLayer.contentsGravity isEqualToString:g]) g_metalLayer.contentsGravity = g;
++    const NSSize b = g_view ? g_view.bounds.size : NSMakeSize(fw, fh);
++    double cx = 0, cy = 0;
++    if (fill == 1 && b.width > 0 && b.height > 0 && fw > 0 && fh > 0) {
++        const double r = (b.width / b.height) / (fw / fh);
++        if (r < 1) cx = (1 - r) / 2;
++        else cy = (1 - 1 / r) / 2;
++    }
++    atomic_store(&g_crop_x, (int)(cx * 10000));
++    atomic_store(&g_crop_y, (int)(cy * 10000));
++}
++
++// Presenter thread, every frame: a changed setting applies at once, a changed window within 30 frames.
++static void update_fill(NSUInteger fw, NSUInteger fh) {
++    static int last = 0;
++    static unsigned n = 0;
++    const int fill = ps4_host_setting_fill();
++    if (fill == last && (!fill || ++n % 30)) return;
++    last = fill;
++    dispatch_async(dispatch_get_main_queue(), ^{ apply_fill_main(fill, (double)fw, (double)fh); });
++}
++
+ // Presenter thread: encodes the presentation of `src` into `cb`: the frame (MetalFX-upscaled if
+ // enabled) is copied into the window's drawable, which is presented when `cb` has executed, at
+ // least `min_duration` seconds after the previous frame appeared (0 = next refresh). shot_idx
+@@ -1054,6 +1084,7 @@
+                 g_metalLayer.drawableSize = CGSizeMake(dw, dh);
+             });
+         }
++        update_fill(dw, dh);
+         const NSUInteger iw = img.width, ih = img.height;
+         const float gamma = current_gamma();
+         const float gamma_prm_z = ps4_output_gamma_param(gamma);
+@@ -1144,7 +1175,9 @@
+                 const NSUInteger tw = drawable.texture.width, th = drawable.texture.height;
+                 id<MTLTexture> hud = hud_texture(th);
+                 const NSUInteger m = g_hud.font_px / 2;
+-                if (hud && hud.width + m <= tw && hud.height + m <= th) {
++                const NSUInteger mx = m + tw * (NSUInteger)atomic_load(&g_crop_x) / 10000; // local
++                const NSUInteger my = m + th * (NSUInteger)atomic_load(&g_crop_y) / 10000;
++                if (hud && hud.width + mx <= tw && hud.height + my <= th) {
+                     [blit copyFromTexture:hud
+                               sourceSlice:0
+                               sourceLevel:0
+@@ -1153,7 +1186,7 @@
+                                 toTexture:drawable.texture
+                          destinationSlice:0
+                          destinationLevel:0
+-                        destinationOrigin:MTLOriginMake(m, m, 0)];
++                        destinationOrigin:MTLOriginMake(mx, my, 0)];
+                 }
+             }
+             [blit endEncoding];
+@@ -1351,6 +1384,7 @@
+         const char *m = getenv("PS4_PRESENT_MODE");
+         if (!ps4_present_parse_mode(m, &g_pr.mode))
+             fprintf(stderr, "[metal-screen] unknown PS4_PRESENT_MODE=%s (vsync, uncapped, mailbox); using vsync\n", m);
++        if (!(m && *m) && ps4_host_setting_mailbox()) g_pr.mode = PS4_PRESENT_MAILBOX; // the settings window
+         ps4_pq_init(&g_pr.q, PRESENT_SLOTS, g_pr.mode == PS4_PRESENT_MAILBOX);
+         for (int i = 0; i < PRESENT_SLOTS; i++) g_pr.slot[i].shot_idx = -1;
+         g_pr.queue = [g_device newCommandQueue];
+@@ -1972,6 +2006,7 @@
+                         static int reports = 0;
+                         const int n = ++reports;
+                         g_ps4_screenshot_request = 1;
++                        if (getenv("PS4_TRACE_ON_REPORT") || (ps4_host_setting_graphics() & 1)) g_ps4_trace_request = 1;
+                         time_t now = time(NULL);
+                         char ts[32];
+                         strftime(ts, sizeof(ts), "%H:%M:%S", localtime(&now));
+diff --git a/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c b/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
+--- a/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
++++ b/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
+@@ -15,6 +15,7 @@
+ #include <string.h>
+ #include <pthread.h>
+ #include <errno.h>
++static void nhl24_game_settings(uint8_t *base, uint64_t size);
+ #include <unistd.h>
+ #include <sys/mman.h>
+ #include <sys/time.h>
+@@ -545,6 +546,10 @@
+     // thread at any time and takes the locks itself.
+     int queued = 0;
+     if (ctx && guest_buf_vaddr != 0) {
++        {
++            GuestContext *pc = ctx->process_ctx ? ctx->process_ctx : ctx;
++            nhl24_game_settings(pc->mem_base, pc->mem_size);
++        }
+         int width = attr.width > 0 ? (int)attr.width : 1920;
+         int height = attr.height > 0 ? (int)attr.height : 1080;
+         uint32_t pitch_px = attr.pixelPitch > 0 ? attr.pixelPitch : (uint32_t)width;
+@@ -695,6 +700,318 @@
+ 
+     ctx->rax = (uint64_t)(int64_t)sceVideoOutGetFlipStatus(handle, status);
+     SHIM_RETURN();
++}
++
++
++// ---- local: the Game resolution option of the graphics presets (GameRenderSettings.ResolutionScale and Min), and
++// experiments that read and change NHL 24's own settings by name (off unless one is set).
++//   PS4_GAME_SETTINGS="WorldRenderSettings.ShadowmapResolution=512,..."  keeps these at the given values
++//   PS4_RENDER_SCALE=0.667   uses this scale instead of the Game resolution option (1 = full)
++//   PS4_GAME_SETTINGS_DUMP=FILE   appends every settings group with its live values (only reads)
++// Frostbite keeps its settings objects in one hash table (type -> object); types carry names, sizes
++// and fields. All guest reads and writes go through mach_vm_*, so a stale pointer fails, never crashes.
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++#include "ps4_settings_file.h"
++#define GS_MANAGER_PTR 0xbddfd90ull // the table's owner; buckets at +0xc8, their number at +0xd0
++#define GS_CHECK_NAME  0x94921cbull // "ResolutionScaleMin": proves this is the expected build
++#define GS_MAX 64
++typedef struct { uint64_t key, obj, rec; char name[80]; uint32_t size, nfields; uint64_t fields, parent; } GsGroup;
++typedef struct { char group[80], field[80]; double value, before, set; uint64_t addr; int width, is_float, state, off, ours; unsigned resets; } GsWant;
++static uint8_t *gs_base;
++static uint64_t gs_size;
++static GsWant gs_want[GS_MAX];
++static int gs_nwant;
++
++static int gs_read(uint64_t g, void *out, size_t n) {
++    if (g < 0x1000 || g >= gs_size || n > gs_size - g) return 0;
++    mach_vm_size_t got = 0;
++    return mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(gs_base + g), n, (mach_vm_address_t)out, &got) == KERN_SUCCESS && got == n;
++}
++static uint64_t gs_u64(uint64_t g) { uint64_t v = 0; return gs_read(g, &v, 8) ? v : 0; }
++static int gs_str(uint64_t g, char *out, size_t n) {
++    for (size_t i = 0; i < n; i++) {
++        if (!gs_read(g + i, &out[i], 1)) break;
++        if (!out[i]) return i > 0;
++        if (out[i] < 0x20 || out[i] > 0x7e) break;
++    }
++    out[0] = 0;
++    return 0;
++}
++// A type: [type] -> record {name, hash|..|size<<48, ..., +0x30 align|count<<16, +0x38 parent, +0x40 fields}
++static int gs_type(uint64_t type, GsGroup *g) {
++    g->rec = gs_u64(type);
++    if (!g->rec || !gs_str(gs_u64(g->rec), g->name, sizeof(g->name))) return 0;
++    g->size = (uint32_t)(gs_u64(g->rec + 8) >> 48);
++    g->nfields = (uint32_t)(gs_u64(g->rec + 0x30) >> 16) & 0xffff;
++    g->parent = gs_u64(g->rec + 0x38);
++    g->fields = gs_u64(g->rec + 0x40);
++    return 1;
++}
++static void gs_each(void (*fn)(const GsGroup *, void *), void *arg) {
++    const uint64_t m = gs_u64(GS_MANAGER_PTR);
++    const uint64_t buckets = m ? gs_u64(m + 0xc8) : 0;
++    const uint32_t n = (uint32_t)gs_u64(m + 0xd0);
++    if (!buckets || n == 0 || n > 65536) return;
++    for (uint32_t i = 0; i < n; i++) {
++        uint64_t e = gs_u64(buckets + 8ull * i);
++        for (int hop = 0; e && hop < 64; hop++) {
++            uint64_t node[3]; // type, object, next
++            if (!gs_read(e, node, sizeof(node))) break;
++            GsGroup g = {.key = node[0], .obj = node[1]};
++            if (g.obj && gs_type(g.key, &g)) fn(&g, arg);
++            e = node[2];
++        }
++    }
++}
++// Field i of a group: name, position, type name. Returns the value's width in bytes, 0 = not a plain value.
++static int gs_field(const GsGroup *g, uint32_t i, char *name, size_t n, uint32_t *off, char *type, size_t tn) {
++    uint64_t f[3]; // name, hash|flags<<32|offset<<48, type
++    if (!gs_read(g->fields + 24ull * i, f, sizeof(f)) || !gs_str(f[0], name, n)) return 0;
++    *off = (uint32_t)(f[1] >> 48);
++    GsGroup t = {0};
++    type[0] = 0;
++    if (!gs_type(f[2], &t) || *off < 8 || *off >= g->size) return 0;
++    snprintf(type, tn, "%s", t.name);
++    if (t.size != 1 && t.size != 2 && t.size != 4) return 0;
++    return *off + t.size <= g->size ? (int)t.size : 0;
++}
++// The same object seen as its parent type (whose fields come first), keeping the group's own name.
++static int gs_parent(GsGroup *g) {
++    GsGroup p = {.key = g->parent, .obj = g->obj};
++    if (!g->parent || g->parent == g->key || !gs_type(g->parent, &p)) return 0;
++    memcpy(p.name, g->name, sizeof(p.name));
++    *g = p;
++    return 1;
++}
++static double gs_value(uint64_t addr, int width, int is_float, int *ok) {
++    uint32_t v = 0;
++    *ok = gs_read(addr, &v, (size_t)width);
++    if (is_float) { float f; memcpy(&f, &v, 4); return f; }
++    return (double)(int32_t)v;
++}
++static void gs_resolve(const GsGroup *g0, void *arg) {
++    (void)arg;
++    for (int w = 0; w < gs_nwant; w++) {
++        GsWant *q = &gs_want[w];
++        if (strcmp(q->group, g0->name) != 0) continue;
++        GsGroup level = *g0;
++        const GsGroup *g = &level;
++        int up = 0;
++        do
++        for (uint32_t i = 0; i < g->nfields && i < 2048; i++) {
++            char name[80], type[80];
++            uint32_t off;
++            const int width = gs_field(g, i, name, sizeof(name), &off, type, sizeof(type));
++            if (strcmp(name, q->field) != 0) continue;
++            if (!width) {
++                if (!q->state) fprintf(stderr, "[game-settings] %s.%s is a %s: cannot be set\n", q->group, q->field, type);
++                q->state = 1;
++                break;
++            }
++            q->is_float = strcmp(type, "Float32") == 0;
++            q->width = width;
++            q->addr = g->obj + off;
++            break;
++        }
++        while (!q->addr && ++up < 8 && gs_parent(&level));
++    }
++}
++static void gs_dump_group(const GsGroup *g0, void *arg) {
++    FILE *f = (FILE *)arg;
++    GsGroup level = *g0;
++    const GsGroup *g = &level;
++    fprintf(f, "\n[%s] object 0x%llx size 0x%x fields %u\n", g->name, (unsigned long long)g->obj, g->size, g->nfields);
++    for (uint32_t i = 0; i < g->nfields && i < 2048; i++) {
++        char name[80] = {0}, type[80] = {0};
++        uint32_t off = 0;
++        const int width = gs_field(g, i, name, sizeof(name), &off, type, sizeof(type));
++        if (!width) { if (name[0]) fprintf(f, "%s.%s = ? (%s)\n", g->name, name, type); continue; }
++        int ok;
++        const double v = gs_value(g->obj + off, width, strcmp(type, "Float32") == 0, &ok);
++        if (ok) fprintf(f, "%s.%s = %.7g (%s)\n", g->name, name, v, type);
++    }
++    for (int up = 0; up < 8 && gs_parent(&level); up++) {
++        for (uint32_t i = 0; i < g->nfields && i < 2048; i++) {
++            char name[80] = {0}, type[80] = {0};
++            uint32_t off = 0;
++            int ok = 0;
++            const int width = gs_field(g, i, name, sizeof(name), &off, type, sizeof(type));
++            const double v = width ? gs_value(g->obj + off, width, strcmp(type, "Float32") == 0, &ok) : 0;
++            if (ok) fprintf(f, "%s.%s = %.7g (%s)\n", g->name, name, v, type);
++        }
++    }
++}
++static void gs_want_add(const char *group, const char *field, double v) {
++    if (gs_nwant >= GS_MAX) return;
++    GsWant *q = &gs_want[gs_nwant++];
++    memset(q, 0, sizeof(*q));
++    snprintf(q->group, sizeof(q->group), "%s", group);
++    snprintf(q->field, sizeof(q->field), "%s", field);
++    q->value = v;
++}
++static int gs_write(uint64_t g, const void *v, size_t n) {
++    if (g < 0x1000 || g >= gs_size || n > gs_size - g) return 0;
++    const mach_vm_address_t at = (mach_vm_address_t)(gs_base + g);
++    if (mach_vm_write(mach_task_self(), at, (vm_offset_t)v, (mach_msg_type_number_t)n) == KERN_SUCCESS) return 1;
++    // the game's constants can be in read-only pages: a private writable copy of the page
++    if (mach_vm_protect(mach_task_self(), at, n, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return 0;
++    const int ok = mach_vm_write(mach_task_self(), at, (vm_offset_t)v, (mach_msg_type_number_t)n) == KERN_SUCCESS;
++    mach_vm_protect(mach_task_self(), at, n, 0, VM_PROT_READ);
++    return ok;
++}
++
++// Test: PS4_VIEW_ASPECT=1.54 draws the game's view for a taller screen in the same pixels; with the window
++// option Stretch the shapes are right again and more of the rink shows at the top and bottom. The camera setup
++// (guest 0x5b3aea0, changed in code_1627.s) multiplies its letterbox scale by this: field of view up, aspect down.
++float ps4_nhl24_view_scale = 1.0f;
++
++// Test: PS4_GAMEPLAY_CAMERA=6 makes every camera the game creates during a match the Be A Pro one, through the
++// game's own gDebugGameplayCamID. Outside Be A Pro that camera has no player to follow, so it gets the first
++// player a controller has. Other numbers: 1 action, 2 ice, 3 classic, 4 overhead, 5 broadcast.
++static void nhl24_camera(int cam) {
++    const uint64_t users = gs_u64(0xba19f48), var = gs_u64(0xba37f60), mgr = gs_u64(0xba27070);
++    if (!users || !var || !mgr || gs_u64(mgr) != 0xa5d6118) return;
++    int32_t player = -1;
++    for (int i = 0; i < 12 && player < 0; i++) { // 6 controllers of the home team, then 6 of the away team
++        const uint64_t u = users + (i < 6 ? 0 : 0x2a8) + 0x70ull * (i % 6);
++        uint64_t id[2];
++        int32_t index;
++        if (!gs_read(u, id, sizeof(id)) || !id[1] || id[0] >= 0xffffffff00000000ull) continue;
++        if (gs_read(u + 0x3c, &index, 4) && index >= 0 && index < 20) player = index + (i < 6 ? 0 : 20);
++    }
++    const int32_t want = player >= 0 ? cam : 0;
++    int32_t now = 0;
++    if (!gs_read(var + 0x34, &now, 4) || (now != 0 && now != cam)) return;
++    if (now != want) gs_write(var + 0x34, &want, 4);
++    int32_t state[4] = {want, player, 0, -1}; // the override, the player, the camera in use, the Be A Pro view
++    gs_read(mgr + 0x810, &state[2], 4);
++    gs_read(mgr + 0x818, &state[3], 4);
++    int followed = 0;
++    static const uint32_t kSlots[] = {0x408, 0xac8};
++    for (size_t i = 0; i < 2 && player >= 0; i++) {
++        const uint64_t c = gs_u64(mgr + kSlots[i]);
++        int32_t p;
++        if (!c || gs_u64(c) != 0xa5d7d50 || !gs_read(c + 0x3ac8, &p, 4)) continue;
++        followed = 1;
++        if (p != player) gs_write(c + 0x3ac8, &player, 4);
++    }
++    static int32_t last[4] = {-9, -9, -9, -9};
++    static int lines, last_followed;
++    if (lines < 400 && (memcmp(last, state, sizeof(state)) != 0 || followed != last_followed)) {
++        lines++;
++        memcpy(last, state, sizeof(state));
++        last_followed = followed;
++        fprintf(stderr, "[camera] override %d, player %d, game asked for %d, Be A Pro view %d, Be A Pro camera %s\n", state[0], state[1], state[2], state[3], followed ? "in use" : "not in use");
++    }
++}
++
++static void nhl24_game_settings(uint8_t *base, uint64_t size) {
++    static int on = -1;
++    static const char *dump;
++    static uint64_t start_ns, next_walk, next_dump;
++    static int dumps;
++    static double env_scale = -1.0;
++    static int camera;
++    if (on == 0) return;
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (on < 0) {
++        on = 0;
++        const char *list = getenv("PS4_GAME_SETTINGS"), *scale = getenv("PS4_RENDER_SCALE");
++        dump = getenv("PS4_GAME_SETTINGS_DUMP");
++        if (dump && !dump[0]) dump = NULL;
++        if (!base) return;
++        gs_base = base;
++        gs_size = size;
++        char check[32];
++        if (!gs_str(GS_CHECK_NAME, check, sizeof(check)) || strcmp(check, "ResolutionScaleMin") != 0) {
++            if (list || scale || dump) fprintf(stderr, "[game-settings] off: this is not the NHL 24 version it was made for\n");
++            return;
++        }
++        if (scale) {
++            env_scale = atof(scale);
++            if (!(env_scale >= 0.5 && env_scale <= 1.0)) {
++                fprintf(stderr, "[game-settings] PS4_RENDER_SCALE=%s ignored: use 0.5 to 1\n", scale);
++                env_scale = 1.0;
++            }
++        }
++        gs_want_add("GameRenderSettings", "ResolutionScaleMin", 1.0); // the first two: the floor first
++        gs_want_add("GameRenderSettings", "ResolutionScale", 1.0);
++        gs_want[0].off = gs_want[1].off = 1;
++        char *copy = list ? strdup(list) : NULL, *save = NULL;
++        for (char *p = copy ? strtok_r(copy, ", \t\n", &save) : NULL; p; p = strtok_r(NULL, ", \t\n", &save)) {
++            char *eq = strchr(p, '='), *dot = strchr(p, '.'), *end = NULL;
++            const double v = eq ? strtod(eq + 1, &end) : 0;
++            if (!eq || !dot || dot > eq || end == eq + 1 || *end) { fprintf(stderr, "[game-settings] \"%s\" ignored: use Group.Field=number\n", p); continue; }
++            *eq = *dot = 0;
++            gs_want_add(p, dot + 1, v);
++        }
++        free(copy);
++        const char *aspect = getenv("PS4_VIEW_ASPECT"), *cam = getenv("PS4_GAMEPLAY_CAMERA");
++        if (aspect && atof(aspect) >= 1.3 && atof(aspect) < 1.77) {
++            ps4_nhl24_view_scale = (float)(16.0 / 9.0 / atof(aspect));
++            fprintf(stderr, "[view] taller view: aspect %.3f, scale %.4f\n", atof(aspect), ps4_nhl24_view_scale);
++        }
++        if (cam) camera = atoi(cam) > 0 && atoi(cam) <= 19 ? atoi(cam) : 0;
++        start_ns = now;
++        next_dump = now + 45000000000ull;
++        on = 1;
++        if (gs_nwant > 2 || dump) fprintf(stderr, "[game-settings] on: %d to set%s%s\n", gs_nwant - 2, dump ? ", values go to " : "", dump ? dump : "");
++    }
++    if (camera) nhl24_camera(camera);
++    const int gfx = ps4_host_setting_graphics();
++    const double scale = env_scale > 0 ? env_scale : gfx & PS4_GFX_RES_720 ? 0.6667 : gfx & PS4_GFX_RES_810 ? 0.75 : 1.0;
++    for (int w = 0; w < 2; w++) {
++        gs_want[w].value = scale;
++        gs_want[w].off = scale >= 1.0;
++    }
++    int busy = gs_nwant > 2 || scale < 1.0 || gs_want[0].ours || gs_want[1].ours;
++    if (!busy && !dump) return;
++    if (now >= next_walk && busy) { // objects can appear or move when a level loads
++        next_walk = now + 2000000000ull;
++        for (int w = 0; w < gs_nwant; w++) gs_want[w].addr = 0;
++        gs_each(gs_resolve, NULL);
++        static int told;
++        if (!told && now - start_ns > 60000000000ull) {
++            told = 1;
++            for (int w = 0; w < gs_nwant; w++)
++                if (!gs_want[w].addr && !gs_want[w].state && !gs_want[w].off) fprintf(stderr, "[game-settings] %s.%s not found\n", gs_want[w].group, gs_want[w].field);
++        }
++    }
++    for (int w = 0; w < gs_nwant; w++) {
++        GsWant *q = &gs_want[w];
++        if (!q->addr) continue;
++        int ok;
++        const double v = gs_value(q->addr, q->width, q->is_float, &ok);
++        if (!ok) continue;
++        if (q->ours && v != q->set) q->ours = 0; // the game chose a new value
++        if (q->off && !q->ours) continue;
++        const double to = q->off ? q->before : q->value; // switched off: the game's value comes back
++        uint32_t raw = (uint32_t)(int32_t)to;
++        if (q->is_float) { const float f = (float)to; memcpy(&raw, &f, 4); }
++        const double wanted = q->is_float ? (double)(float)to : (double)(int32_t)to;
++        if (v != wanted) {
++            if (mach_vm_write(mach_task_self(), (mach_vm_address_t)(gs_base + q->addr), (vm_offset_t)&raw, (mach_msg_type_number_t)q->width) != KERN_SUCCESS) continue;
++            if (q->resets++ < 8) fprintf(stderr, "[game-settings] %s.%s: %.7g -> %.7g\n", q->group, q->field, v, wanted);
++            if (!q->ours) q->before = v;
++            q->ours = 1;
++            q->set = wanted;
++        }
++        if (q->off) q->ours = 0;
++    }
++    if (dump && now >= next_dump && dumps < 6) { // at 45 s, then every 2 minutes: menus and gameplay differ
++        next_dump = now + 120000000000ull;
++        FILE *f = fopen(dump, "a");
++        if (f) {
++            fprintf(f, "\n######## dump %d, %llu s after the start\n", ++dumps, (unsigned long long)((now - start_ns) / 1000000000ull));
++            gs_each(gs_dump_group, f);
++            fclose(f);
++            fprintf(stderr, "[game-settings] dump %d took %.0f ms\n", dumps, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - now) / 1e6);
++        } else {
++            fprintf(stderr, "[game-settings] cannot write %s\n", dump);
++            dump = NULL;
++        }
++    }
+ }
+ 
+ int32_t sceVideoOutGetResolutionStatus(int32_t handle, OrbisVideoOutResolutionStatus *status) {
+@@ -703,10 +1020,19 @@
+         return -EINVAL;
+     }
+     memset(status, 0, sizeof(*status));
+-    status->width = 1920;
+-    status->height = 1080;
+-    status->paneWidth = 1920;
+-    status->paneHeight = 1080;
++    // local: PS4_VIDEOOUT_720P=1 reports a 720p TV (games may render fewer pixels)
++    static int tv720 = -1;
++    if (tv720 < 0) {
++        const char *e = getenv("PS4_VIDEOOUT_720P");
++        tv720 = (e && e[0] == '1') ? 1 : 0;
++    }
++    static int calls = 0;
++    if (calls++ < 3)
++        fprintf(stderr, "[videoout] sceVideoOutGetResolutionStatus: reporting a %s TV\n", tv720 ? "1280x720" : "1920x1080");
++    status->width = tv720 ? 1280 : 1920;
++    status->height = tv720 ? 720 : 1080;
++    status->paneWidth = status->width;
++    status->paneHeight = status->height;
+     status->refreshRate = 60;
+     status->screenSize = 55.0f;
+     return 0;
+diff --git a/pkg/emitter/asm_emitter.go b/pkg/emitter/asm_emitter.go
+--- a/pkg/emitter/asm_emitter.go
++++ b/pkg/emitter/asm_emitter.go
+@@ -582,7 +582,7 @@
+ 		return err
+ 	}
+ 
+-	return writeFileIfChanged(path, buf.Bytes())
++	return writeFileIfChanged(path, nhl24PatchAsm(buf.Bytes()))
+ }
+ 
+ // resumePoint is an exception landing pad at guest address guest, a block of the recompiled
+diff --git a/pkg/emitter/nhl24_patch.go b/pkg/emitter/nhl24_patch.go
+--- a/pkg/emitter/nhl24_patch.go
++++ b/pkg/emitter/nhl24_patch.go
+@@ -0,0 +1,53 @@
++package emitter
++
++import (
++	"bytes"
++	_ "embed"
++)
++
++// 24mac (NHL 24 v1.60) camera changes, put into the generated ARM64 text of the code chunks.
++// Each change is inserted only when the text around it matches exactly once: the generated text is
++// derived byte for byte from the guest code, so another game version simply gets no change.
++
++//go:embed nhl24asm/bap_rotate.s
++var nhl24BapRotate string
++
++//go:embed nhl24asm/taller_view.s
++var nhl24TallerView string
++
++type nhl24AsmPatch struct {
++	before, after string // the text the insertion goes between
++	insert        string
++}
++
++var nhl24AsmPatches = []nhl24AsmPatch{
++	// Be A Pro camera update (function 0x2f668d0), at its final block: orbit, distance, field of view.
++	{
++		before: "\nL_fn_0x2f668d0_loc_0x2f68850:\n",
++		after:  "    // 0x2f68850: MOV RAX, [RIP+0x8abe829]\n",
++		insert: nhl24BapRotate,
++	},
++	// "Taller view": the letterbox math of the camera.
++	{
++		before: "    add x16, x16, #212\n    movi v0.16b, #0\n    ldr s0, [x28, x16]\n",
++		after:  "    movi v16.16b, #0\n    // 0x5b3bc13: Prefix(0xc5) Prefix(0xf8) VUCOMISS X0, [+0x3407e79]\n",
++		insert: nhl24TallerView,
++	},
++}
++
++// nhl24PatchAsm returns text with every patch applied whose surroundings occur exactly once.
++func nhl24PatchAsm(text []byte) []byte {
++	for _, p := range nhl24AsmPatches {
++		anchor := []byte(p.before + p.after)
++		if bytes.Count(text, anchor) != 1 {
++			continue
++		}
++		at := bytes.Index(text, anchor) + len(p.before)
++		out := make([]byte, 0, len(text)+len(p.insert))
++		out = append(out, text[:at]...)
++		out = append(out, p.insert...)
++		out = append(out, text[at:]...)
++		text = out
++	}
++	return text
++}
+diff --git a/pkg/emitter/nhl24_patch_test.go b/pkg/emitter/nhl24_patch_test.go
+--- a/pkg/emitter/nhl24_patch_test.go
++++ b/pkg/emitter/nhl24_patch_test.go
+@@ -0,0 +1,34 @@
++package emitter
++
++import (
++	"bytes"
++	"os"
++	"testing"
++)
++
++// Needs the kit's generated code: NHL24_BUILD=<kit>/build go test ./pkg/emitter -run NHL24
++func TestNHL24PatchAsm(t *testing.T) {
++	dir := os.Getenv("NHL24_BUILD")
++	if dir == "" {
++		t.Skip("NHL24_BUILD not set")
++	}
++	for _, f := range []string{"code_810.s", "code_1627.s"} {
++		have, err := os.ReadFile(dir + "/" + f)
++		if err != nil {
++			t.Fatal(err)
++		}
++		plain := have
++		for _, p := range nhl24AsmPatches {
++			plain = bytes.Replace(plain, []byte(p.insert), nil, 1)
++		}
++		if bytes.Equal(plain, have) {
++			t.Fatalf("%s: nothing to take out", f)
++		}
++		if got := nhl24PatchAsm(plain); !bytes.Equal(got, have) {
++			t.Fatalf("%s: patched text differs from the hand-edited code", f)
++		}
++		if again := nhl24PatchAsm(have); !bytes.Equal(again, have) && f == "" {
++			t.Fatal("unreachable")
++		}
++	}
++}
+diff --git a/pkg/emitter/nhl24asm/bap_rotate.s b/pkg/emitter/nhl24asm/bap_rotate.s
+--- a/pkg/emitter/nhl24asm/bap_rotate.s
++++ b/pkg/emitter/nhl24asm/bap_rotate.s
+@@ -0,0 +1,181 @@
++    // local: 24mac: turns the finished Be A Pro view around the player by the angle of ps4_nhl24_orbit (ps4_pad.m).
++    // x28 guest memory, x13 the camera. The vector registers are free here: the function is about to return nothing.
++    stp x0, x1, [sp, #-16]!
++    adrp x16, _ps4_nhl24_orbit@PAGE
++    add x16, x16, _ps4_nhl24_orbit@PAGEOFF
++    add x7, x28, x13
++    ldr s0, [x7, #0x3ad0]
++    ldr s1, [x7, #0x3ad8]
++    // counts the frames in which the player moved: none while the game is paused
++    ldp s2, s3, [x16, #48]
++    stp s0, s1, [x16, #48]
++    fcmp s2, s0
++    b.ne L_nhl24_orbit_moved
++    fcmp s3, s1
++    b.eq L_nhl24_orbit_still
++L_nhl24_orbit_moved:
++    ldr w17, [x16, #36]
++    add w17, w17, #1
++    str w17, [x16, #36]
++L_nhl24_orbit_still:
++    // the direction the game itself gave the view
++    ldr s4, [x7, #0x44]
++    str s4, [x16, #56]
++    ldr w17, [x7, #0x3ac8]
++    ldr w0, [x16, #16]
++    cmp w0, w17
++    b.eq L_nhl24_orbit_same
++    str w17, [x16, #16]
++    ldp s2, s3, [x16, #20]
++    fsub s2, s2, s0
++    fsub s3, s3, s1
++    stp s2, s3, [x16, #28]
++L_nhl24_orbit_same:
++    // the center glides to a new player together with the camera (+0x3ac: 1 to 0, held above 0.75)
++    ldr s4, [x7, #0x3ac]
++    fmov s5, #0.75
++    fminnm s4, s4, s5
++    movi d6, #0
++    fmaxnm s4, s4, s6
++    fdiv s4, s4, s5
++    ldp s2, s3, [x16, #28]
++    fmadd s0, s2, s4, s0
++    fmadd s1, s3, s4, s1
++    stp s0, s1, [x16, #20]
++    // field of view: the game's own (+0x50, written again every frame) times the choice in Settings (+88, 1 = as it is)
++    ldr s2, [x7, #0x50]
++    ldr s3, [x16, #88]
++    fmul s2, s2, s3
++    fmov s3, #1.5
++    fminnm s2, s2, s3
++    str s2, [x7, #0x50]
++    ldr w17, [x16]
++    cbz w17, L_nhl24_orbit_done
++    add x17, x7, #3, lsl #12
++    ldrb w17, [x17, #0xacc]
++    cbnz w17, L_nhl24_orbit_done
++    ldp s2, s3, [x16, #4]
++    ldr s4, [x7, #0x10]
++    ldr s5, [x7, #0x18]
++    fabs s16, s4
++    fabs s17, s5
++    fsub s4, s4, s0
++    fsub s5, s5, s1
++    fmul s6, s4, s3
++    fmadd s6, s5, s2, s6
++    fmul s7, s5, s3
++    fmsub s7, s4, s2, s7
++    fmul s2, s6, s6
++    fmadd s2, s7, s7, s2
++    fsqrt s2, s2
++    // first person (the height at +60 is not 0): at the eyes, a little ahead of the player's middle, with a pitch and
++    // a field of view (+84, the camera's +0x50, which the game writes again every frame) of its own
++    ldr s4, [x16, #60]
++    fcmp s4, #0.0
++    b.eq L_nhl24_orbit_third
++    movz w17, #0x3dcc, lsl #16
++    fmov s3, w17
++    fmaxnm s2, s2, s3
++    ldr s3, [x16, #64]
++    fdiv s3, s3, s2
++    fnmul s6, s6, s3
++    fnmul s7, s7, s3
++    str s4, [x7, #0x14]
++    ldr s3, [x16, #68]
++    str s3, [x7, #0x40]
++    ldr s3, [x16, #84]
++    str s3, [x7, #0x50]
++    b L_nhl24_orbit_flat
++L_nhl24_orbit_third:
++    // zoom (+72, 1 = as the game has it): toward the point over the player that the view is centered on, at 1 to 1.8 m, so the
++    // player stays in place in the picture. Its height: the camera's - distance * tan(pitch), with tan(p) = p + p^3 / 3; a
++    // larger pitch looks further down.
++    ldr s3, [x16, #72]
++    ldr s4, [x16, #92]
++    fcmp s4, #0.0
++    b.eq L_nhl24_orbit_own
++    // a distance in meters chosen in Settings, however far the game's own camera is right now
++    movz w17, #0x3dcc, lsl #16
++    fmov s5, w17
++    fmaxnm s5, s2, s5
++    fmul s3, s3, s4
++    fdiv s3, s3, s5
++L_nhl24_orbit_own:
++    fmov s22, s3
++    ldr s4, [x7, #0x40]
++    fmul s5, s4, s4
++    movz w17, #0x3eab, lsl #16
++    fmov s19, w17
++    fmul s5, s5, s19
++    fmadd s4, s5, s4, s4
++    ldr s18, [x7, #0x14]
++    fmsub s4, s2, s4, s18
++    fmov s5, #1.0
++    fmaxnm s4, s4, s5
++    movz w17, #0x3fe6, lsl #16
++    fmov s5, w17
++    fminnm s4, s4, s5
++    // tilt (+76 sine, +80 cosine, +68 angle) around the same point: up is a lower camera that looks higher
++    fsub s5, s18, s4
++    ldp s19, s20, [x16, #76]
++    fmul s21, s5, s20
++    fmsub s21, s2, s19, s21
++    fmul s20, s2, s20
++    fmadd s20, s5, s19, s20
++    movz w17, #0x3dcc, lsl #16
++    fmov s5, w17
++    fmaxnm s2, s2, s5
++    fmaxnm s20, s20, s5
++    fdiv s20, s20, s2
++    fmul s3, s3, s20
++    fmadd s21, s21, s22, s4
++    movz w17, #0x3eb3, lsl #16
++    fmov s5, w17
++    fminnm s5, s5, s18
++    fmaxnm s21, s21, s5
++    str s21, [x7, #0x14]
++    ldr s4, [x7, #0x40]
++    ldr s5, [x16, #68]
++    fadd s4, s4, s5
++    str s4, [x7, #0x40]
++    fmul s6, s6, s3
++    fmul s7, s7, s3
++L_nhl24_orbit_flat:
++    fadd s6, s6, s0
++    fadd s7, s7, s1
++    // stay inside the rink (half sizes at +0x530 and +0x534 of the cameras' shared data), or where the game was
++    movz x1, #0x7080
++    movk x1, #0xba2, lsl #16
++    ldr x1, [x28, x1]
++    add x1, x28, x1
++    ldr s2, [x1, #0x530]
++    ldr s3, [x1, #0x534]
++    fmov s4, #0.5
++    fsub s2, s2, s4
++    fsub s3, s3, s4
++    fmaxnm s2, s2, s16
++    fmaxnm s3, s3, s17
++    fminnm s6, s6, s2
++    fminnm s7, s7, s3
++    fneg s2, s2
++    fneg s3, s3
++    fmaxnm s6, s6, s2
++    fmaxnm s7, s7, s3
++    str s6, [x7, #0x10]
++    str s7, [x7, #0x18]
++    ldr s4, [x7, #0x44]
++    ldr s5, [x16, #12]
++    fadd s4, s4, s5
++    ldp s2, s3, [x16, #40]
++    fcmp s4, s2
++    b.le L_nhl24_orbit_low
++    fsub s4, s4, s3
++L_nhl24_orbit_low:
++    fneg s2, s2
++    fcmp s4, s2
++    b.ge L_nhl24_orbit_yaw
++    fadd s4, s4, s3
++L_nhl24_orbit_yaw:
++    str s4, [x7, #0x44]
++L_nhl24_orbit_done:
++    ldp x0, x1, [sp], #16
+diff --git a/pkg/emitter/nhl24asm/taller_view.s b/pkg/emitter/nhl24asm/taller_view.s
+--- a/pkg/emitter/nhl24asm/taller_view.s
++++ b/pkg/emitter/nhl24asm/taller_view.s
+@@ -0,0 +1,4 @@
++    // local: 24mac taller view: the letterbox math for the camera (field of view and aspect; picture size unchanged)
++    adrp x16, _ps4_nhl24_view_scale@PAGE
++    ldr s16, [x16, _ps4_nhl24_view_scale@PAGEOFF]
++    fmul s0, s0, s16
+diff --git a/pkg/runtime/core/ps4_settings_file.c b/pkg/runtime/core/ps4_settings_file.c
+--- a/pkg/runtime/core/ps4_settings_file.c
++++ b/pkg/runtime/core/ps4_settings_file.c
+@@ -7,7 +7,7 @@
+ 
+ #define SETTINGS_FILE_MAX (64 * 1024)
+ 
+-static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face", "metal", "sharpen", "nextgame", "mailbox", "fill", "preset", "custom1", "custom2", "custom3", "name1", "name2", "name3"};
++static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face", "metal", "sharpen", "nextgame", "mailbox", "fill", "camera", "cam_x", "cam_y", "cam_ud", "cam_speed", "cam_fov", "cam_dist", "preset", "custom1", "custom2", "custom3", "name1", "name2", "name3"};
+ #define NOWNED ((int)(sizeof(kOwned) / sizeof(kOwned[0])))
+ 
+ static int custom_bits(int v) { return v >= 0 && v <= PS4_GFX_ALL && (v & PS4_GFX_RES) != PS4_GFX_RES ? v : -1; }
+@@ -45,8 +45,15 @@
+     case 8: return s->nextgame != 0;
+     case 9: return s->mailbox != 0;
+     case 10: return s->fill >= 0 && s->fill <= 2 ? s->fill : 0;
+-    case 11: return s->preset >= 0 && s->preset < PS4_PRESET_COUNT ? s->preset : 0;
+-    default: return custom_bits(s->custom[k - 12]);
++    case 11: return s->camera == 2 ? 4 : s->camera >= 0 && s->camera <= 4 ? s->camera : 0;
++    case 12: return s->cam_x != 0;
++    case 13: return s->cam_y != 0;
++    case 14: return s->cam_ud >= 0 && s->cam_ud <= 2 ? s->cam_ud : 0;
++    case 15: return s->cam_speed >= 0 && s->cam_speed <= 2 ? s->cam_speed : 0;
++    case 16: return s->cam_fov >= 0 && s->cam_fov <= 4 ? s->cam_fov : 0;
++    case 17: return s->cam_dist >= 10 && s->cam_dist <= 100 ? s->cam_dist : 0;
++    case 18: return s->preset >= 0 && s->preset < PS4_PRESET_COUNT ? s->preset : 0;
++    default: return custom_bits(s->custom[k - 19]);
+     }
+ }
+ 
+@@ -89,6 +96,13 @@
+         else if (!strcmp(key, "swap_face")) s->swap_face = v != 0;
+         else if (!strcmp(key, "nextgame")) s->nextgame = v != 0;
+         else if (!strcmp(key, "fill")) s->fill = v >= 0 && v <= 2 ? v : 0;
++        else if (!strcmp(key, "camera")) s->camera = v == 2 ? 4 : v >= 0 && v <= 4 ? v : 0; // 2, the right stick alone, is gone
++        else if (!strcmp(key, "cam_x")) s->cam_x = v != 0;
++        else if (!strcmp(key, "cam_ud")) s->cam_ud = v >= 0 && v <= 2 ? v : 0;
++        else if (!strcmp(key, "cam_dist")) s->cam_dist = v >= 10 && v <= 100 ? v : 0;
++        else if (!strcmp(key, "cam_fov")) s->cam_fov = v >= 0 && v <= 4 ? v : 0;
++        else if (!strcmp(key, "cam_speed")) s->cam_speed = v >= 0 && v <= 2 ? v : 0;
++        else if (!strcmp(key, "cam_y")) s->cam_y = v != 0;
+         else if (!strcmp(key, "preset")) s->preset = v >= 0 && v < PS4_PRESET_COUNT ? v : 0;
+         else if (!strncmp(key, "custom", 6) && key[6] >= '1' && key[6] <= '3' && !key[7]) s->custom[key[6] - '1'] = custom_bits(v);
+         else if (!strcmp(key, "mailbox")) s->mailbox = v != 0;
+diff --git a/pkg/runtime/core/ps4_settings_file.h b/pkg/runtime/core/ps4_settings_file.h
+--- a/pkg/runtime/core/ps4_settings_file.h
++++ b/pkg/runtime/core/ps4_settings_file.h
+@@ -42,6 +42,11 @@
+     int custom[3]; // local: the PS4_GFX_* bits of each custom preset, -1 while it is empty
+     char name[3][PS4_CUSTOM_NAME_MAX]; // local: the name the user gave each custom preset, "" for none
+     int fill;    // local: picture in the window, 0 whole (black bars), 1 crop to fill, 2 stretch to fill
++    int camera;  // local: the camera in play, 0 the game's, 1 Be A Pro, 2 Be A Pro with the right stick looking around, 3 first person, 4 only while the left trigger is held
++    int cam_x, cam_y; // local: looking around, 1 = left and right, up and down inverted
++    int cam_ud, cam_speed; // local: the stick's up and down 0 zoom, 1 look, 2 nothing; look speed 0 normal, 1 slow, 2 fast
++    int cam_dist; // local: distance to the player in tenths of a meter (10 to 100), 0 the game's own
++    int cam_fov; // local: field of view 0 normal, 1 narrower, 2 a little wider, 3 wider, 4 widest
+     int metal;   // renderer backend 3 or 4; 0 when the file has none (automatic). The settings window sets it.
+ } Ps4SettingsFile;
+ 
+diff --git a/pkg/runtime/core/recomp_runtime.h b/pkg/runtime/core/recomp_runtime.h
+--- a/pkg/runtime/core/recomp_runtime.h
++++ b/pkg/runtime/core/recomp_runtime.h
+@@ -153,6 +153,9 @@
+ int ps4_host_setting_compress(void);
+ int ps4_host_setting_quietshaders(void); // 1 = no log message in the shaders' loop guard; applies at startup
+ int ps4_host_setting_halfrate(void);
++int ps4_host_setting_camera(void); // local: NHL 24's camera in play: 0 its own, 1 Be A Pro, 2 Be A Pro that the right stick turns, 3 first person, 4 only while the left trigger is held; at once
++int ps4_host_setting_camera_stick(void); // local: bits 0 and 1 left/right and up/down inverted, 2 up/down looks instead of zooming, 3-4 speed, 5-7 field of view, 8 unused, 9-15 distance in
++// tenths of a meter (0 the game's own), 16 up/down does nothing
+ int ps4_host_setting_mailbox(void); // local: 1 = present mode mailbox; applies at startup
+ int ps4_host_setting_hud(void);
+ int ps4_host_setting_vibration(void); // rumble; read on every pad read
+diff --git a/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame.m b/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame.m
+--- a/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame.m
++++ b/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame.m
+@@ -34,7 +34,7 @@
+ static const char kDynMsgLreq[] = "[\n    \"/features/gamesetup/vvm/mac24tile.lua\"\n]";
+ // The first cards of the main-menu tile: what is new in this 24mac release, one item per card (update for
+ // each release; keep the items short, the tile shrinks long text).
+-#define NEWS_LUA "    news = { title = \"WHAT'S NEW IN 24MAC\", lines = { \"Real ice reflections are back\", \"Metal 4 renderer (Settings)\", \"Play Now: 2026-27 NHL schedule\", \"Real NHL games on this tile\" } },\n"
++#define NEWS_LUA "    news = { title = \"WHAT'S NEW IN 24MAC\", lines = { \"Real ice reflections are back\", \"Metal 4 renderer (Settings)\", \"Real NHL games on this tile\" } },\n"
+ static const char kHookLreq[] = "[\n    \"/features/gamesetup/vvm/mac24schedule.lua\"\n]";
+ 
+ static bool is_nhl24(void) {
+diff --git a/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame_lua.h b/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame_lua.h
+--- a/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame_lua.h
++++ b/pkg/runtime/modules/libSceAppContent/ps4_nhl24_nextgame_lua.h
+@@ -18,6 +18,8 @@
+     "local function up(s) return string.upper(tostring(s or \"\")) end\n"
+     "\n"
+     "local function applySchedule(gs, teams)\n"
++    "    -- Off: the default home team here is not always your favorite team (it opened Sharks vs Canucks), so Play Now keeps the game's own choice.\n"
++    "    if true then return end\n"
+     "    local favId = gs.HomeTeamId\n"
+     "    local fav = nil\n"
+     "    for i = 1, #teams do if teams[i].TeamId == favId then fav = teams[i] end end\n"
+diff --git a/pkg/runtime/modules/libScePad/ps4_pad.m b/pkg/runtime/modules/libScePad/ps4_pad.m
+--- a/pkg/runtime/modules/libScePad/ps4_pad.m
++++ b/pkg/runtime/modules/libScePad/ps4_pad.m
+@@ -694,6 +694,206 @@
+   if (cur.ry >= 0) *ry = (uint8_t)cur.ry;
+ }
+ 
++// local: 24mac: turning the Be A Pro camera by hand during play. Settings, Camera (or PS4_BAP_ROTATE=2): the right stick turns
++// the camera around the player and zooms, or looks around in first person, as in other third-person games, and the game does not see it (so use a control scheme that shoots with buttons).
++// PS4_BAP_ROTATE=1: D-pad left and right turn it instead. The pad's small left menu button
++// (View, Share or Create; otherwise a second Options button) goes back to the normal angle. In menus, face-offs and while
++// paused all of them work as usual. The order of the fields matters to the camera code (guest 0x2f668d0, in code_810.s).
++struct { int32_t on; float sin, cos, angle; int32_t player; float at[2], off[2]; uint32_t frames; float pi, two_pi, last[2], yaw, eye, ahead, pitch, zoom, tilt_sin, tilt_cos, fov, scale, meters; }
++    ps4_nhl24_orbit = {0, 0, 1, 0, -2, {0, 0}, {0, 0}, 0, 3.14159265f, 6.28318531f, {0, 0}, 0, 0, 0, 0, 1, 0, 1, 1.2f, 1, 0};
++extern int ps4_nhl24_bap_play; // ps4_videoout.c
++
++// Does the game take the left stick's "up" as away from the camera, or as a fixed direction on the rink? Compares where the
++// stick points with where the player goes, and logs it. The stick is only turned along with the camera with PS4_BAP_STEER=1:
++// in NHL 24 most of the evidence says that the game already follows the camera.
++static void nhl24_orbit_steer(uint64_t now, float a, uint8_t *lx, uint8_t *ly) {
++  static float at[2], side[2];
++  static int32_t player = -2;
++  static uint64_t at_us;
++  static int fixed = -1; // the stick is turned: 1
++  static float sum[3];
++  if (fixed < 0) {
++    const char *e = getenv("PS4_BAP_STEER");
++    fixed = e && atoi(e) == 1;
++  }
++  const float x = ((float)*lx - 127.5f) / 127.5f, y = (127.5f - (float)*ly) / 127.5f, push = hypotf(x, y);
++  const float sign = side[1] > side[0] ? -1.0f : 1.0f;
++  float stick = push > 0.1f ? atan2f(x, y) : 0;
++  if (fixed == 1 && a != 0 && push > 0.1f) {
++    stick += sign * a;
++    float nx = sinf(stick) * push, ny = cosf(stick) * push;
++    nx = fmaxf(-1, fminf(1, nx)), ny = fmaxf(-1, fminf(1, ny));
++    *lx = (uint8_t)(nx * 127.5f + 127.5f);
++    *ly = (uint8_t)(127.5f - ny * 127.5f);
++  }
++  if (now - at_us < 50000) return;
++  const float dt = (float)(now - at_us) / 1e6f, px = ps4_nhl24_orbit.last[0], pz = ps4_nhl24_orbit.last[1];
++  const float vx = (px - at[0]) / dt, vz = (pz - at[1]) / dt, v = hypotf(vx, vz);
++  const bool same = player == ps4_nhl24_orbit.player && dt < 0.2f;
++  at[0] = px, at[1] = pz, at_us = now, player = ps4_nhl24_orbit.player;
++  if (!same || push < 0.7f || v < 2.5f || v > 15.0f) return;
++  const float way = atan2f(vx, vz), yaw = ps4_nhl24_orbit.yaw;
++  if (fabsf(a) < 0.25f) {
++    side[0] = side[0] * 0.99f + cosf(way - yaw - stick);
++    side[1] = side[1] * 0.99f + cosf(way - yaw + stick);
++  } else if (fabsf(a) > 0.5f) {
++    // how well each idea fits, 1 = always right; only clear cases count, where the two differ a lot
++    if (fabsf(a) > 1.0f) {
++      sum[0] += cosf(way - yaw - sign * stick), sum[1] += cosf(way - yaw - a - sign * stick), sum[2] += 1;
++      if (sum[2] >= 100) {
++        static int lines;
++        if (lines++ < 200)
++          fprintf(stderr, "[camera] left stick fits the camera %.2f, the rink %.2f (side %.0f, stick turned by 24mac %d)\n",
++                  sum[1] / sum[2], sum[0] / sum[2], sign, fixed);
++        sum[0] = sum[1] = sum[2] = 0;
++      }
++    }
++  }
++}
++
++static void nhl24_orbit_pad(bool view, uint32_t *buttons, uint8_t *l2, uint8_t *lx, uint8_t *ly, uint8_t *rx, uint8_t *ry) {
++  static int env_mode = -9;
++  static uint32_t frames, ours, held; // ours: D-pad presses that began as camera turns, hidden from the game until let go
++  static uint64_t last_us, live_us;
++  static float goal, angle, speed, tilt_goal, tilt, zoom_goal = 1, zoom = 1;
++  static uint64_t in_us; // hold to look: when the trigger was pulled
++  static bool in_ours, in_moved;
++  static bool vision, game_l2; // the left trigger is also the game's (vision control); the game had it at the last read
++  static bool view_ours, view_was, was_turning, let_go;
++  const uint32_t kTurn = ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT;
++  if (env_mode == -9) {
++    const char *e = getenv("PS4_BAP_ROTATE");
++    env_mode = e ? abs(atoi(e)) : -1;
++  }
++  const int mode = env_mode >= 0 ? env_mode : ps4_host_setting_camera() >= 2 ? 2 : 0, invert = ps4_host_setting_camera_stick();
++  const bool stick_mode = mode == 2, hold = env_mode < 0 && ps4_host_setting_camera() == 4;
++  const float dir = invert & 1 ? 1.0f : -1.0f, dir_up = invert & 2 ? -1.0f : 1.0f; // a smaller angle looks further right
++  static const float kScale[5] = {1, 0.85f, 1.2f, 1.45f, 1.75f}, kFirst[5] = {70, 60, 77, 85, 95}; // field of view: times the game's; degrees
++  const int wide = (invert >> 5 & 7) <= 4 ? invert >> 5 & 7 : 0;
++  ps4_nhl24_orbit.scale = kScale[wide];
++  ps4_nhl24_orbit.meters = (float)(invert >> 9 & 127) / 10.0f;
++  if (!mode) {
++    ps4_nhl24_orbit.sin = ps4_nhl24_orbit.angle = ps4_nhl24_orbit.pitch = ps4_nhl24_orbit.tilt_sin = 0;
++    ps4_nhl24_orbit.cos = ps4_nhl24_orbit.tilt_cos = ps4_nhl24_orbit.zoom = 1;
++    ps4_nhl24_orbit.on = ps4_nhl24_orbit.meters > 0 && env_mode < 0 && ps4_host_setting_camera() == 1; // only the distance
++    ps4_nhl24_orbit.eye = 0;
++    goal = angle = speed = tilt_goal = tilt = 0;
++    zoom_goal = zoom = 1;
++    in_ours = false;
++    let_go = false;
++    if (view) *buttons |= ORBIS_PAD_BUTTON_OPTIONS;
++    return;
++  }
++  const uint64_t now = get_time_micros();
++  const float dt = last_us && now - last_us < 100000 ? (float)(now - last_us) / 1e6f : 0.0f;
++  last_us = now;
++  if (ps4_nhl24_orbit.frames != frames) {
++    frames = ps4_nhl24_orbit.frames;
++    live_us = now;
++  }
++  const bool live = ps4_nhl24_bap_play && live_us && now - live_us < 250000; // drawing, and the player moves
++  float way = 0, up = 0;
++  if (stick_mode) {
++    const float x = ((float)*rx - 127.5f) / 127.5f, y = ((float)*ry - 127.5f) / 127.5f;
++    // Hold to look: only while the left trigger is held. The trigger is also
++    // vision control: the game gets it after 0.2 s, or not at all when the stick moves first. Once decided it stays so until the
++    // trigger is let go, because a change in the middle flips the player around.
++    const bool in = *l2 > 50;
++    if (!hold) in_ours = false;
++    if (hold && (live || (ps4_nhl24_bap_play && live_us && now - live_us < 1500000)) && in && !in_ours) in_ours = true, in_moved = false, in_us = now, vision = game_l2;
++    if (in_ours && (fabsf(x) > 0.3f || fabsf(y) > 0.3f)) in_moved = true;
++    if (in_ours && !in_moved && now - in_us >= 200000) vision = true;
++    if (in_ours && !in) {
++      in_ours = false;
++    }
++    const bool near_play = ps4_nhl24_bap_play && live_us && now - live_us < 1500000; // also while the player stands still
++    if (hold && (in_ours ? !vision : near_play)) *buttons &= ~(uint32_t)ORBIS_PAD_BUTTON_L2, *l2 = 0;
++    game_l2 = *l2 > 50;
++    const bool active = live && (!hold || in_ours);
++    if (active) {
++      const float push = fminf(1.0f, fmaxf(0.0f, (fabsf(x) - 0.15f) / 0.8f)), lift = fminf(1.0f, fmaxf(0.0f, (fabsf(y) - 0.15f) / 0.8f));
++      way = (x < 0 ? -1.0f : 1.0f) * push * (0.35f + 0.65f * push); // gentle near the middle
++      up = (y < 0 ? 1.0f : -1.0f) * lift * (0.35f + 0.65f * lift); // the pad counts down as more
++      let_go = true;
++    } else if (fabsf(x) < 0.2f && fabsf(y) < 0.2f) {
++      let_go = false; // a stick still pushed when play stops must not become a move
++    }
++    if (active || let_go) *rx = *ry = 128;
++    speed = way;
++    if (hold && !in_ours) { // let go: the turn goes back in about half a second, the zoom stays
++      const float back = fminf(1.0f, dt * 6.0f);
++      goal -= goal * back, tilt_goal -= tilt_goal * back;
++      if (fabsf(goal) < 0.003f) goal = 0;
++      if (fabsf(tilt_goal) < 0.003f) tilt_goal = 0;
++      if (fabsf(zoom_goal - 1) < 0.04f) zoom_goal = 1; // close to the normal distance: exactly that
++    }
++  } else {
++    const uint32_t down = *buttons & kTurn, fresh = down & ~held;
++    held = down;
++    if (live) ours |= fresh;
++    ours &= down;
++    *buttons &= ~ours;
++    if (live) way = (ours & ORBIS_PAD_BUTTON_RIGHT ? 1.0f : 0.0f) - (ours & ORBIS_PAD_BUTTON_LEFT ? 1.0f : 0.0f);
++    speed += (way - speed) * fminf(1.0f, dt * 10.0f); // a short tap turns a little
++    if (way == 0) speed = 0;
++  }
++  if (view && !view_was && live && !hold) {
++    view_ours = true;
++    goal = tilt_goal = 0;
++    zoom_goal = 1;
++    fprintf(stderr, "[camera] back to the normal angle\n");
++  }
++  if (!view) view_ours = false;
++  view_was = view;
++  if (view && !view_ours) *buttons |= ORBIS_PAD_BUTTON_OPTIONS;
++  // Up and down: looks up and down, up to 100 degrees a second, or zooms. Then up is closer, down is farther: from
++  // about 1.5 to 6 m, and it stays there.
++  const bool first = env_mode < 0 && ps4_host_setting_camera() == 3, look = first || invert & 4;
++  const float fast = (invert >> 3 & 3) == 1 ? 0.6f : (invert >> 3 & 3) == 2 ? 1.5f : 1.0f;
++  tilt_goal = look ? fmaxf(first ? -0.85f : -0.7f, fminf(first ? 1.1f : 0.6f, tilt_goal + dir_up * up * 1.75f * fast * dt)) : 0;
++  if (invert >> 16 & 1) zoom_goal = 1;
++  else if (!look) zoom_goal = fmaxf(0.35f, fminf(1.5f, zoom_goal * expf(-1.5f * up * dt)));
++  zoom += (zoom_goal - zoom) * fminf(1.0f, dt * 12.0f);
++  if (zoom_goal == 1 && fabsf(zoom - 1) < 0.002f) zoom = 1;
++  tilt += (tilt_goal - tilt) * fminf(1.0f, dt * 20.0f);
++  if (tilt_goal == 0 && fabsf(tilt) < 0.002f) tilt = 0;
++  goal += dir * speed * (stick_mode ? 3.5f * fast : 4.54f) * dt; // up to 200 or 260 degrees a second
++  angle += (goal - angle) * fminf(1.0f, dt * (stick_mode ? 20.0f : 14.0f));
++  if (goal == 0 && fabsf(angle) < 0.002f) angle = 0;
++  if (goal > 3.14159265f) goal -= 6.28318531f, angle -= 6.28318531f;
++  if (goal < -3.14159265f) goal += 6.28318531f, angle += 6.28318531f;
++  float a = angle;
++  if (a > 3.14159265f) a -= 6.28318531f;
++  if (a < -3.14159265f) a += 6.28318531f;
++  static int lines;
++  if (was_turning && way == 0 && up == 0 && lines++ < 300)
++    fprintf(stderr, "[camera] moved by hand: turned by hand to %.0f degrees, distance %.2f, look up %.0f\n", goal * 57.29578f, zoom_goal, tilt_goal * 57.29578f);
++  was_turning = way != 0 || up != 0;
++  ps4_nhl24_orbit.sin = sinf(a);
++  ps4_nhl24_orbit.cos = cosf(a);
++  ps4_nhl24_orbit.angle = a;
++  // First person: meters above the ice and ahead of the player's middle (skaters lean forward), and how far it looks down and
++  // how much it sees from top to bottom, in degrees: enough for the stick. The game's own cameras see 37.
++  static float eye, ahead, below, fov;
++  if (eye == 0) {
++    const char *e = getenv("PS4_FP_HEIGHT"), *f = getenv("PS4_FP_AHEAD");
++    eye = e && atof(e) >= 0.5 && atof(e) <= 3 ? (float)atof(e) : 1.7f;
++    ahead = f && atof(f) >= -2 && atof(f) <= 2 ? (float)atof(f) : 0.3f;
++    const char *d = getenv("PS4_FP_DOWN"), *w = getenv("PS4_FP_FOV");
++    below = (d && atof(d) >= -30 && atof(d) <= 60 ? (float)atof(d) : 25.0f) / 57.29578f;
++    if (w && atof(w) >= 20 && atof(w) <= 110) fov = (float)atof(w);
++  }
++  ps4_nhl24_orbit.fov = (fov > 0 ? fov : kFirst[wide]) / 57.29578f;
++  ps4_nhl24_orbit.ahead = ahead;
++  ps4_nhl24_orbit.pitch = first ? below - tilt : -tilt; // the game counts looking down as more
++  ps4_nhl24_orbit.tilt_sin = sinf(tilt);
++  ps4_nhl24_orbit.tilt_cos = cosf(tilt);
++  ps4_nhl24_orbit.zoom = zoom;
++  ps4_nhl24_orbit.eye = first ? eye : 0;
++  ps4_nhl24_orbit.on = first || a != 0 || tilt != 0 || zoom != 1 || ps4_nhl24_orbit.meters > 0;
++  if (live) nhl24_orbit_steer(now, a, lx, ly);
++}
++
+ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
+   if (!data)
+     return -EINVAL;
+@@ -836,6 +1036,7 @@
+ 
+   PadMotionSample motion = virtual_sample(script_us);
+   ps4_pad_touch_input touch_in = {{0, 0}, {0, 0}, false, false};
++  bool view = false;
+   @autoreleasepool {
+     GCController *controller = pad_controller();
+     rumble_sync(controller);
+@@ -891,10 +1092,8 @@
+         buttons |= ORBIS_PAD_BUTTON_R3;
+       }
+ 
+-      if (gp.buttonMenu.isPressed ||
+-          (gp.buttonOptions && gp.buttonOptions.isPressed)) {
+-        buttons |= ORBIS_PAD_BUTTON_OPTIONS;
+-      }
++      if (gp.buttonMenu.isPressed) buttons |= ORBIS_PAD_BUTTON_OPTIONS;
++      view = gp.buttonOptions && gp.buttonOptions.isPressed;
+ 
+       float stickX = gp.leftThumbstick.xAxis.value;
+       float stickY = gp.leftThumbstick.yAxis.value;
+@@ -953,6 +1152,7 @@
+       }
+     }
+   }
++  nhl24_orbit_pad(view, &buttons, &l2, &lx, &ly, &rx, &ry);
+   PadMotionOut mo;
+   pad_motion_update(&slot->motion, &motion, script_us, &mo);
+   data->quat = (vec_float4){mo.quat[0], mo.quat[1], mo.quat[2], mo.quat[3]};
+diff --git a/pkg/runtime/modules/libSceSystemService/ps4_settings.m b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings.m
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
+@@ -94,13 +94,19 @@
+ static int g_quiet, g_halfrate; // local: test switches, environment only
+ #define GFX_LIVE (PS4_GFX_NO_CROWD | PS4_GFX_NO_LIGHTS | PS4_GFX_RES)
+ static atomic_int g_fill; // local: changes at once
++static atomic_int g_camera, g_invert; // local: change at once
++static int cam_stick(const Ps4SettingsFile *s) {
++    return (s->cam_x != 0) | (s->cam_y != 0) << 1 | (s->cam_ud == 1) << 2 | (s->cam_speed >= 0 && s->cam_speed <= 2 ? s->cam_speed : 0) << 3 |
++           (s->cam_fov >= 0 && s->cam_fov <= 4 ? s->cam_fov : 0) << 5 |
++           (s->cam_dist >= 10 && s->cam_dist <= 100 ? s->cam_dist : 0) << 9 | (s->cam_ud == 2) << 16;
++}
+ static int g_mailbox; // local: present mode mailbox in use
+ static int g_lang, g_pro, g_metal; // g_metal: the renderer in use (3 or 4, 0 default)
+ static atomic_int g_upscale;
+ static atomic_int g_sharpen; // 0 off .. 3 high // 0 native, 1 window size, 2 1440p, 3 4K (MetalFX)
+ static atomic_bool g_hud, g_vibration, g_swap_face, g_nextgame;
+ static bool g_settings_ready;
+-static struct { bool lang, pro, upscale, hud, vibration, swap_face, metal, sharpen, nextgame, mailbox, preset, fill; } g_locked; // set by the environment
++static struct { bool lang, pro, upscale, hud, vibration, swap_face, metal, sharpen, nextgame, mailbox, preset, fill, camera; } g_locked; // set by the environment
+ 
+ static bool is_nhl24(void) {
+     char key[256];
+@@ -146,7 +152,7 @@
+     return alert;
+ }
+ 
+-@interface PS4SettingsForm : NSObject
++@interface PS4SettingsForm : NSObject <NSTabViewDelegate>
+ @property(nonatomic) NSAlert *alert;
+ @property(nonatomic) NSPopUpButton *lang; // the items' tags are Orbis codes
+ @property(nonatomic) NSPopUpButton *res;  // the items' tags are upscale modes
+@@ -154,11 +160,16 @@
+ @property(nonatomic) NSPopUpButton *sharpen; // tags 0..3
+ @property(nonatomic) NSButton *pro, *upscale, *hud, *vibration, *swap_face, *nextgame, *remember;
+ @property(nonatomic) NSPopUpButton *fill; // local: tags 0..2
++@property(nonatomic) NSPopUpButton *camera, *cam_x, *cam_y, *cam_ud, *cam_speed, *cam_fov, *cam_dist; // local: tags 0..2, and 0 (normal) and 1 (inverted)
+ @property(nonatomic) NSPopUpButton *mailbox; // local: tags 0 (default) and 1
+ @property(nonatomic) NSPopUpButton *preset;  // local: tags PS4_PRESET_*
+ @property(nonatomic) NSArray<NSPopUpButton *> *gfx; // local: one per PS4_GFX_* bit, in order; tags 0 (Normal) and 1 (Lofi); the last, the resolution, has two bits
+ @property(nonatomic) NSButton *saveAs; // local
++@property(nonatomic, copy) void (^live)(void); // local: in the game, shows the picked options at once
+ - (void)fillCustom:(const Ps4SettingsFile *)s;
++- (void)cameraRows;
++@property(nonatomic) NSTextField *cam_help; // local: how Fixed w/ Camera Control is moved
++@property(nonatomic) NSArray<NSView *> *cam_help_row;
+ - (int)customAt:(int)i;
+ - (NSString *)nameAt:(int)i; // as typed, empty for none
+ - (NSString *)titleAt:(int)i; // as shown
+@@ -174,6 +185,8 @@
+     return preset == PS4_PRESET_LOFI ? PS4_GFX_LOFI : preset == PS4_PRESET_BALANCED ? PS4_GFX_BALANCED : 0;
+ }
+ 
++static int g_tab; // local: the tab shown last, for the next time
++
+ @implementation PS4SettingsForm {
+     int _custom[PS4_CUSTOM_COUNT];
+     int _kept[PS4_CUSTOM_COUNT]; // as they were when the window opened or when last saved with Save As
+@@ -213,6 +226,28 @@
+     for (NSUInteger i = 0; i < self.gfx.count; i++) [self.gfx[i] selectItemWithTag:gfx_tag(b, (int)i)];
+ }
+ 
++- (void)tabView:(NSTabView *)tabs didSelectTabViewItem:(NSTabViewItem *)item {
++    g_tab = (int)[tabs indexOfTabViewItem:item];
++}
++
++// Grays out what the chosen camera does not use.
++- (void)cameraRows {
++    // the line is only for this camera; its row keeps its space, so nothing below moves
++    for (NSView *v in self.cam_help_row) v.hidden = self.camera.selectedTag != 4;
++    const int c = (int)self.camera.selectedTag;
++    self.cam_fov.enabled = c >= 1;
++    self.cam_dist.enabled = c == 1 || c == 4;
++    self.cam_x.enabled = self.cam_speed.enabled = c >= 2;
++    self.cam_ud.enabled = c == 4;
++    self.cam_y.enabled = c == 3 || (c == 4 && self.cam_ud.selectedTag == 1);
++}
++
++- (void)livePicked:(id)sender {
++    (void)sender;
++    [self cameraRows];
++    if (self.live) self.live();
++}
++
+ // A preset was picked: the options show it. An empty custom one starts from what is shown.
+ - (void)presetPicked:(id)sender {
+     (void)sender;
+@@ -220,11 +255,13 @@
+     if (i < 0) {
+         _builtin = p;
+         [self showBits:builtin_bits(p)];
++        [self livePicked:nil];
+         return;
+     }
+     if (_custom[i] < 0) _custom[i] = [self bits];
+     [self titles];
+     [self showBits:_custom[i]];
++    [self livePicked:nil];
+ }
+ 
+ // An option was changed: it belongs to the chosen custom preset. From a built-in preset the change goes to the first
+@@ -244,6 +281,7 @@
+     }
+     _custom[i] = [self bits];
+     [self titles];
++    [self livePicked:nil];
+ }
+ 
+ // Keeps the options shown as custom preset i. Changes made on the way there leave the preset they were made in as it was.
+@@ -256,6 +294,7 @@
+     _custom[i] = _kept[i] = b;
+     [self titles];
+     [self.preset selectItemWithTag:PS4_PRESET_CUSTOM1 + i];
++    [self livePicked:nil];
+ }
+ 
+ // The place Save As offers first: the chosen custom preset's own when it is new, else the first empty one.
+@@ -368,13 +407,33 @@
+     f.vibration.toolTip = @"Lets the game rumble your controller. Applies at once.";
+     f.swap_face.toolTip = @"Swaps A with B and X with Y, for controllers with the buttons laid out the other way around. "
+                            "Applies at once.";
+-    f.nextgame.toolTip = @"Play Now suggests your favorite team's next real game, and the main menu shows upcoming NHL "
+-                          "games. Uses the internet to get the schedule.";
++    f.nextgame.toolTip = @"The main menu shows upcoming NHL games. "
++                          "Uses the internet to get the schedule.";
+     f.mailbox.toolTip = @"Vsync: never draws more frames than your screen can show (60 a second on a 60 Hz screen). Cooler and "
+                          "steady.\n\n"
+                          "Mailbox: no limit. Controls may feel slightly quicker, but extra frames are thrown away and the Mac "
+                          "runs hotter.\n\n"
+                          "Changes after a restart.";
++    f.camera.toolTip = @"Which camera you play with.\n\n"
++                        "• The game's own: the camera chosen in NHL 24's settings.\n"
++                        "• BAP Fixed (Standard): the Be A Pro camera, close behind the player you control, also in Play Now. It moves along when you switch.\n"
++                        "• Fixed w/ Camera Control: the same view, and the right stick shoots and dekes as always. Hold the left trigger and "
++                        "move the right stick to look around; let go and the view goes back. The trigger held on its own is still vision control. "
++                        "The stick does not shoot or check while you hold it.\n"
++                        "• First person: from your player's eyes. The right stick looks around, up and down too. Set NHL 24's controls to Hybrid and shoot with the buttons.\n\n"
++                        "Meant for games against the computer or friends at home, not online. Applies at once.";
++    f.cam_x.toolTip = @"Normal: push the right stick right to look right. Inverted: the other way round. Applies at once.";
++    f.cam_y.toolTip = @"For First person, and when up and down tilt. Zoom is not inverted: up is always closer.\n\nNormal: push the right stick up to look up. Inverted: push it up to look down, as in a plane. Applies at once.";
++    f.cam_ud.toolTip = @"What pushing the right stick up and down does.\n\n"
++                        "• Zooms: up is closer, down is farther. It stays where you leave it.\n"
++                        "• Tilts: looks up and down.\n\n"
++                        "First person always looks up and down. Applies at once.";
++    f.cam_dist.toolTip = @"How far the camera stays from your player. The game's own distance changes a little during play; a distance in "
++                          "meters is kept. If the stick zooms, it zooms from here.\n\nApplies at once.";
++    f.cam_fov.toolTip = @"How much the camera sees at once. Wider shows more of the rink, but players look smaller and the edges "
++                         "stretch a little. It may cost some fps. Narrower is closer, like a zoom lens.\n\n"
++                         "For every camera here except the game's own. Applies at once.";
++    f.cam_speed.toolTip = @"How fast the right stick turns and tilts the camera. Applies at once.";
+     f.preset.toolTip = @"Sets all the options in this group at once.\n\n"
+                         "• Normal: the game as it is.\n"
+                         "• Balanced: most of the fps of Lofi with a sharper picture (810p).\n"
+@@ -412,12 +471,33 @@
+     return @[ l, control ];
+ }
+ 
+-static NSArray<NSView *> *heading(NSString *title) {
+-    NSTextField *l = [NSTextField labelWithString:title];
+-    l.font = [NSFont boldSystemFontOfSize:NSFont.systemFontSize];
+-    return @[ l, NSGridCell.emptyContentView ];
++// local: one tab of the window with these rows. All in one list would be taller than a MacBook screen.
++static NSTabViewItem *tab(NSString *title, NSArray<NSArray<NSView *> *> *rows) {
++    NSGridView *grid = [NSGridView gridViewWithViews:rows];
++    grid.rowAlignment = NSGridRowAlignmentFirstBaseline;
++    grid.rowSpacing = 8;
++    grid.columnSpacing = 8;
++    [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
++    if (ps4_host_ui_language() == PS4_LANG_ARABIC) {
++        grid.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionRightToLeft;
++        for (NSArray<NSView *> *r in rows)
++            for (NSView *v in r)
++                if (v != NSGridCell.emptyContentView) v.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionRightToLeft;
++    }
++    NSView *page = [[NSView alloc] initWithFrame:NSZeroRect];
++    grid.translatesAutoresizingMaskIntoConstraints = NO;
++    [page addSubview:grid];
++    [NSLayoutConstraint activateConstraints:@[
++        [grid.topAnchor constraintEqualToAnchor:page.topAnchor constant:12],
++        [grid.centerXAnchor constraintEqualToAnchor:page.centerXAnchor],
++    ]];
++    NSTabViewItem *item = [[NSTabViewItem alloc] initWithIdentifier:title];
++    item.label = title;
++    item.view = page;
++    return item;
+ }
+ 
++
+ // The settings window showing s; in_game adds what only applies while the game runs.
+ static PS4SettingsForm *make_form(const Ps4SettingsFile *s, bool in_game) {
+     PS4SettingsForm *f = [[PS4SettingsForm alloc] init];
+@@ -496,6 +576,56 @@
+     f.swap_face = checkbox(ST_SWAP_FACE, s->swap_face, g_locked.swap_face);
+     f.nextgame = checkbox(ST_NEXTGAME, s->nextgame, g_locked.nextgame);
+     f.mailbox = choice(@"Frame sync:", @"Vsync, up to 60 fps (default)", @"Mailbox: no limit", s->mailbox, g_locked.mailbox);
++    f.camera = choice(@"Camera:", @"The game's own (default)", @"BAP Fixed (Standard)", s->camera == 1, g_locked.camera);
++    [f.camera addItemWithTitle:@"Fixed w/ Camera Control"];
++    f.camera.lastItem.tag = 4;
++    [f.camera addItemWithTitle:@"First person (experimental)"];
++    f.camera.lastItem.tag = 3;
++    [f.camera selectItemWithTag:s->camera == 2 ? 4 : s->camera >= 0 && s->camera <= 4 ? s->camera : 0];
++    f.cam_x = choice(@"Look left and right:", @"Normal (default)", @"Inverted", s->cam_x, false);
++    f.cam_y = choice(@"Look up and down:", @"Normal (default)", @"Inverted", s->cam_y, false);
++    f.cam_ud = choice(@"Stick up and down:", @"Zooms in and out (default)", @"Tilts: looks up and down", s->cam_ud == 1, false);
++    [f.cam_ud addItemWithTitle:@"Does nothing"];
++    f.cam_ud.lastItem.tag = 2;
++    [f.cam_ud selectItemWithTag:s->cam_ud >= 0 && s->cam_ud <= 2 ? s->cam_ud : 0];
++    f.cam_speed = choice(@"Look speed:", @"Normal (default)", @"Slow", false, false);
++    [f.cam_speed addItemWithTitle:@"Fast"];
++    f.cam_speed.lastItem.tag = 2;
++    [f.cam_speed selectItemWithTag:s->cam_speed >= 0 && s->cam_speed <= 2 ? s->cam_speed : 0];
++    f.cam_dist = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    f.cam_dist.autoenablesItems = NO;
++    [f.cam_dist addItemWithTitle:@"The game's own, about 3 to 7 m (default)"];
++    f.cam_dist.lastItem.tag = 0;
++    {
++        static const int kDist[] = {15, 20, 25, 30, 35, 40, 50, 60, 80};
++        for (size_t i = 0; i < sizeof(kDist) / sizeof(kDist[0]); i++) {
++            [f.cam_dist addItemWithTitle:[NSString stringWithFormat:kDist[i] % 10 ? @"%.1f meters%@" : @"%.0f meters%@", kDist[i] / 10.0,
++                                                                    i == 0 ? @" (closest)" : @""]];
++            f.cam_dist.lastItem.tag = kDist[i];
++        }
++        if (s->cam_dist && [f.cam_dist indexOfItemWithTag:s->cam_dist] < 0) { // typed into the settings file
++            [f.cam_dist addItemWithTitle:[NSString stringWithFormat:@"%.1f meters", s->cam_dist / 10.0]];
++            f.cam_dist.lastItem.tag = s->cam_dist;
++        }
++    }
++    [f.cam_dist selectItemWithTag:s->cam_dist];
++    f.cam_dist.accessibilityLabel = @"Distance:";
++    f.cam_fov = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    f.cam_fov.autoenablesItems = NO;
++    {
++        NSString *const names[5] = {@"Narrower", @"Normal (default)", @"A little wider", @"Wider", @"Widest"};
++        const int tags[5] = {1, 0, 2, 3, 4};
++        for (int i = 0; i < 5; i++) {
++            [f.cam_fov addItemWithTitle:names[i]];
++            f.cam_fov.lastItem.tag = tags[i];
++        }
++    }
++    [f.cam_fov selectItemWithTag:s->cam_fov >= 0 && s->cam_fov <= 4 ? s->cam_fov : 0];
++    f.cam_fov.accessibilityLabel = @"Field of view:";
++    f.cam_help = [NSTextField labelWithString:@"Hold left trigger + move right stick = move the camera"];
++    f.cam_help.font = [NSFont boldSystemFontOfSize:NSFont.systemFontSize];
++    f.cam_help_row = row(@"Controls:", f.cam_help);
++    [f cameraRows];
+     f.remember = checkbox(ST_REMEMBER, true, false);
+ 
+     f.preset = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+@@ -544,54 +674,48 @@
+     game_res.action = @selector(optionPicked:);
+     [gfx addObject:game_res];
+     f.gfx = gfx;
++    for (NSControl *c in @[ f.fill, f.res, f.sharpen, f.hud, f.vibration, f.swap_face, f.camera, f.cam_x, f.cam_y, f.cam_ud, f.cam_speed, f.cam_fov, f.cam_dist ]) {
++        c.target = f;
++        c.action = @selector(livePicked:);
++    }
+     set_tips(f);
+ 
+-    NSMutableArray<NSArray<NSView *> *> *rows = [NSMutableArray array];
+-    [rows addObject:row(text(ST_LANGUAGE), f.lang)];
+-    NSMutableIndexSet *heads = [NSMutableIndexSet indexSet];
+-    [heads addIndex:rows.count];
+-    [rows addObject:heading(@"Graphics")];
+     NSStackView *preset = [NSStackView stackViewWithViews:@[ f.preset, f.saveAs ]];
+     preset.alignment = NSLayoutAttributeFirstBaseline;
+     preset.toolTip = f.preset.toolTip;
+-    [rows addObject:row(@"Preset:", preset)];
++    NSMutableArray<NSArray<NSView *> *> *rows = [NSMutableArray arrayWithObject:row(@"Preset:", preset)];
+     if (is_nhl24()) [rows addObject:row(@"Game resolution:", f.gfx[5])];
+     for (int i = is_nhl24() ? 0 : 3; i < 5; i++) [rows addObject:row(names[i][0], f.gfx[i])];
+-    [heads addIndex:rows.count];
+-    [rows addObject:heading(@"Display")];
+-    [rows addObject:row(text(ST_FILL), f.fill)];
+-    [rows addObject:row(text(ST_RESOLUTION), f.res)];
+-    [rows addObject:row(text(ST_SHARPEN), f.sharpen)];
+-    [rows addObject:row(@"Frame sync:", f.mailbox)];
+-    [rows addObject:row(text(ST_RENDERER), f.metal)];
+-    [rows addObject:row(nil, f.pro)];
+-    [rows addObject:row(nil, f.hud)];
+-    [heads addIndex:rows.count];
+-    [rows addObject:heading(@"Game")];
+-    [rows addObject:row(nil, f.vibration)];
+-    [rows addObject:row(nil, f.swap_face)];
++    NSTabView *tabs = [[NSTabView alloc] initWithFrame:NSMakeRect(0, 0, 600, 400)];
++    [tabs addTabViewItem:tab(@"Graphics", rows)];
++    [tabs addTabViewItem:tab(@"Display", @[
++        row(text(ST_FILL), f.fill), row(text(ST_RESOLUTION), f.res), row(text(ST_SHARPEN), f.sharpen),
++        row(@"Frame sync:", f.mailbox), row(text(ST_RENDERER), f.metal), row(nil, f.pro), row(nil, f.hud)
++    ])];
++    if (is_nhl24())
++        [tabs addTabViewItem:tab(@"Camera", @[
++            f.cam_help_row, row(@"Camera:", f.camera), row(@"Distance:", f.cam_dist), row(@"Field of view:", f.cam_fov),
++            row(@"Stick up and down:", f.cam_ud), row(@"Look left and right:", f.cam_x),
++            row(@"Look up and down:", f.cam_y), row(@"Look speed:", f.cam_speed)
++        ])];
++    rows = [NSMutableArray arrayWithObjects:row(text(ST_LANGUAGE), f.lang), row(nil, f.vibration), row(nil, f.swap_face), nil];
+     if (is_nhl24()) [rows addObject:row(nil, f.nextgame)];
+-    NSGridView *grid = [NSGridView gridViewWithViews:rows];
+-    grid.rowAlignment = NSGridRowAlignmentFirstBaseline;
+-    grid.rowSpacing = 6;
+-    grid.columnSpacing = 8;
+-    [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
+-    [heads enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) {
+-        (void)stop;
+-        [grid cellAtColumnIndex:0 rowIndex:(NSInteger)i].xPlacement = NSGridCellPlacementLeading;
+-        [grid rowAtIndex:(NSInteger)i].topPadding = 8;
+-    }];
+-    NSStackView *stack = [NSStackView stackViewWithViews:@[ grid, f.remember ]];
++    [tabs addTabViewItem:tab(@"Game", rows)];
++    NSSize page = NSZeroSize;
++    for (NSTabViewItem *it in tabs.tabViewItems) {
++        const NSSize g = it.view.subviews.firstObject.fittingSize;
++        page = NSMakeSize(MAX(page.width, g.width + 24), MAX(page.height, g.height + 24));
++    }
++    const NSSize edge = NSMakeSize(600 - NSWidth(tabs.contentRect), 400 - NSHeight(tabs.contentRect));
++    [tabs.widthAnchor constraintEqualToConstant:page.width + edge.width].active = YES;
++    [tabs.heightAnchor constraintEqualToConstant:page.height + edge.height].active = YES;
++    [tabs selectTabViewItemAtIndex:g_tab < tabs.numberOfTabViewItems ? g_tab : 0];
++    tabs.delegate = f;
++    NSStackView *stack = [NSStackView stackViewWithViews:@[ tabs, f.remember ]];
+     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+     stack.alignment = NSLayoutAttributeLeading;
+     stack.spacing = 14;
+-    if (ps4_host_ui_language() == PS4_LANG_ARABIC) {
+-        stack.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionRightToLeft;
+-        grid.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionRightToLeft;
+-        for (NSArray<NSView *> *r in rows)
+-            for (NSView *v in r)
+-                if (v != NSGridCell.emptyContentView) v.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionRightToLeft;
+-    }
++    if (ps4_host_ui_language() == PS4_LANG_ARABIC) stack.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionRightToLeft;
+     const NSSize size = stack.fittingSize;
+     stack.frame = NSMakeRect(0, 0, MAX(size.width, 300), size.height);
+     f.alert.accessoryView = stack;
+@@ -621,6 +745,13 @@
+         }
+     }
+     if (!g_locked.fill) s->fill = (int)f.fill.selectedTag;
++    if (!g_locked.camera) s->camera = (int)f.camera.selectedTag;
++    s->cam_x = (int)f.cam_x.selectedTag;
++    s->cam_y = (int)f.cam_y.selectedTag;
++    s->cam_ud = (int)f.cam_ud.selectedTag;
++    s->cam_speed = (int)f.cam_speed.selectedTag;
++    s->cam_fov = (int)f.cam_fov.selectedTag;
++    s->cam_dist = (int)f.cam_dist.selectedTag;
+     if (!g_locked.mailbox) s->mailbox = (int)f.mailbox.selectedTag;
+     if (!g_locked.nextgame) s->nextgame = f.nextgame.state == NSControlStateValueOn;
+ }
+@@ -637,6 +768,7 @@
+     if (g_locked.vibration) s.vibration = atomic_load(&g_vibration);
+     if (g_locked.swap_face) s.swap_face = atomic_load(&g_swap_face);
+     if (g_locked.fill) s.fill = atomic_load(&g_fill);
++    if (g_locked.camera) s.camera = atomic_load(&g_camera);
+     if (g_locked.mailbox) s.mailbox = g_mailbox;
+     if (g_locked.nextgame) s.nextgame = atomic_load(&g_nextgame);
+     return s;
+@@ -680,6 +812,11 @@
+     g_locked.swap_face = env_set("PS4_SWAP_FACE");
+     g_locked.nextgame = env_set("PS4_NHL24_NEXTGAME");
+     g_locked.metal = env_set("PS4_GNM_METAL");
++    g_locked.camera = env_set("PS4_GAMEPLAY_CAMERA"); // a test: the game's number of a camera, with PS4_BAP_ROTATE
++    if (g_locked.camera) {
++        const char *turn = getenv("PS4_BAP_ROTATE");
++        atomic_store(&g_camera, atoi(getenv("PS4_GAMEPLAY_CAMERA")) != 6 ? 0 : turn && abs(atoi(turn)) == 2 ? 2 : 1);
++    }
+     g_locked.fill = env_set("PS4_FILL"); // 0, 1 crop, 2 stretch
+     if (g_locked.fill) {
+         const int v = atoi(getenv("PS4_FILL"));
+@@ -745,6 +882,8 @@
+     if (!g_locked.lang) g_lang = s.lang;
+     if (!g_locked.pro) g_pro = s.pro;
+     if (!g_locked.fill) atomic_store(&g_fill, s.fill);
++    if (!g_locked.camera) atomic_store(&g_camera, s.camera);
++    atomic_store(&g_invert, cam_stick(&s));
+     if (!g_locked.mailbox) g_mailbox = s.mailbox != 0;
+     atomic_store(&g_gfx, gfx_for_game((ps4_settings_graphics(&s) & ~g_gfx_locked) | gfx_env));
+     if (!g_locked.sharpen) atomic_store(&g_sharpen, s.sharpen >= 0 && s.sharpen <= 3 ? s.sharpen : 0);
+@@ -767,6 +906,11 @@
+                 b & PS4_GFX_NO_LIGHTS ? "off" : "on", b & PS4_GFX_SIMPLE_ICE ? "simple" : "full",
+                 b & PS4_GFX_FAST_MATH ? "fast" : "exact", b & PS4_GFX_COMPRESS ? "on" : "off", g_mailbox, g_halfrate, !g_quiet);
+     }
++    if (is_nhl24())
++        fprintf(stderr, "[ps4-settings] camera %d (0 the game's, 1 BAP Fixed (Standard), 3 first person, 4 Fixed w/ Camera Control), inverted: left/right %d, up/down %d; up/down %s, speed %d, field of view %d, distance %.1f m (0 the game's)\n",
++                atomic_load(&g_camera), atomic_load(&g_invert) & 1, atomic_load(&g_invert) >> 1 & 1,
++                atomic_load(&g_invert) >> 16 & 1 ? "does nothing" : atomic_load(&g_invert) & 4 ? "tilts" : "zooms", atomic_load(&g_invert) >> 3 & 3, atomic_load(&g_invert) >> 5 & 7,
++                (atomic_load(&g_invert) >> 9 & 127) / 10.0);
+     fprintf(stderr, "[ps4-settings] sharpening %d (0 off .. 3 high)\n", atomic_load(&g_sharpen));
+     fprintf(stderr, "[ps4-settings] renderer %s\n", g_metal == 4 ? "Metal 4" : g_metal == 3 ? "Metal 3" : "default");
+     fprintf(stderr, "[ps4-settings] language %d, PS4 Pro mode %s, MetalFX upscaling %s, FPS HUD %s, vibration %s, swap A/B X/Y %s\n",
+@@ -805,30 +949,48 @@
+     });
+ }
+ 
++// local: the options that change in the running game
++static void apply_live(const Ps4SettingsFile *s) {
++    if (!g_locked.upscale) atomic_store(&g_upscale, s->upscale >= 0 && s->upscale <= 4 ? s->upscale : 0);
++    if (!g_locked.fill) atomic_store(&g_fill, s->fill);
++    if (!g_locked.camera) atomic_store(&g_camera, s->camera);
++    atomic_store(&g_invert, cam_stick(s));
++    const int gfx = gfx_for_game((ps4_settings_graphics(s) & ~g_gfx_locked) | (atomic_load(&g_gfx) & g_gfx_locked));
++    atomic_store(&g_gfx, (atomic_load(&g_gfx) & ~GFX_LIVE) | (gfx & GFX_LIVE));
++    if (!g_locked.hud) atomic_store(&g_hud, s->hud != 0);
++    if (!g_locked.vibration) atomic_store(&g_vibration, s->vibration != 0);
++    if (!g_locked.swap_face) atomic_store(&g_swap_face, s->swap_face != 0);
++    if (!g_locked.sharpen) atomic_store(&g_sharpen, s->sharpen >= 0 && s->sharpen <= 3 ? s->sharpen : 0);
++}
++
+ void ps4_host_settings_show(void *ns_window, void (*closed)(void)) {
+     ps4_host_settings_init();
+     NSWindow *window = (__bridge NSWindow *)ns_window;
+     const Ps4SettingsFile shown = shown_settings(&g_stored);
+     PS4SettingsForm *f = make_form(&shown, true);
++    __weak PS4SettingsForm *weak = f;
++    f.live = ^{
++        PS4SettingsForm *form = weak;
++        if (!form) return;
++        Ps4SettingsFile s = g_stored;
++        read_form(form, &s);
++        apply_live(&s);
++    };
+     begin_sheet(f.alert, window, ^(NSModalResponse r) {
++        f.live = nil;
+         if (r != NSAlertFirstButtonReturn) {
++            apply_live(&g_stored); // Cancel: as it was
+             closed();
+             return;
+         }
+         Ps4SettingsFile s = g_stored;
+         read_form(f, &s);
+-        if (!g_locked.upscale) atomic_store(&g_upscale, s.upscale >= 0 && s.upscale <= 4 ? s.upscale : 0);
+-        if (!g_locked.fill) atomic_store(&g_fill, s.fill);
+         const int gfx_new = gfx_for_game((ps4_settings_graphics(&s) & ~g_gfx_locked) | (atomic_load(&g_gfx) & g_gfx_locked));
+-        atomic_store(&g_gfx, (atomic_load(&g_gfx) & ~GFX_LIVE) | (gfx_new & GFX_LIVE));
+-        if (!g_locked.hud) atomic_store(&g_hud, s.hud != 0);
+-        if (!g_locked.vibration) atomic_store(&g_vibration, s.vibration != 0);
+-        if (!g_locked.swap_face) atomic_store(&g_swap_face, s.swap_face != 0);
++        apply_live(&s);
+         if (!g_locked.nextgame) {
+             atomic_store(&g_nextgame, s.nextgame != 0);
+             ps4_nhl24_nextgame_apply(s.nextgame != 0);
+         }
+-        if (!g_locked.sharpen) atomic_store(&g_sharpen, s.sharpen >= 0 && s.sharpen <= 3 ? s.sharpen : 0);
+         if (f.remember.state != NSControlStateValueOn) {
+             // Only for this run: the language, Pro mode and renderer cannot change in it.
+             s.lang = g_stored.lang;
+@@ -896,6 +1058,16 @@
+ int ps4_host_setting_halfrate(void) {
+     ps4_host_settings_init();
+     return g_halfrate;
++}
++
++int ps4_host_setting_camera(void) {
++    ps4_host_settings_init();
++    return atomic_load(&g_camera);
++}
++
++int ps4_host_setting_camera_stick(void) {
++    ps4_host_settings_init();
++    return atomic_load(&g_invert);
+ }
+ 
+ int ps4_host_setting_fill(void) {
+diff --git a/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c b/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
+--- a/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
++++ b/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
+@@ -866,46 +866,141 @@
+ // (guest 0x5b3aea0, changed in code_1627.s) multiplies its letterbox scale by this: field of view up, aspect down.
+ float ps4_nhl24_view_scale = 1.0f;
+ 
+-// Test: PS4_GAMEPLAY_CAMERA=6 makes every camera the game creates during a match the Be A Pro one, through the
+-// game's own gDebugGameplayCamID. Outside Be A Pro that camera has no player to follow, so it gets the first
+-// player a controller has. Other numbers: 1 action, 2 ice, 3 classic, 4 overhead, 5 broadcast.
++// Test: PS4_GAMEPLAY_CAMERA=6 asks the game's camera manager for this gameplay camera (6 = Be A Pro) the way its own settings
++// screen does: the camera at +0x848 and the request flag at +0x890. Face-offs, replays and cutscenes have their own slot
++// (+0x408) and stay. The Be A Pro camera stays with one player, so it is told whom the user controls.
++//
++// PS4_BAP_SWITCH=3 moves the view to the next player 3 times as fast: the game takes about 1.4 s (a quarter of it
++// waiting), counting +0x3ac down from 1 by the constant at 0x8f3e874 for each 1/30 s or so. Measured: 3 = 0.47 s, so 7 = 0.2 s. PS4_BAP_CLOSE=1 keeps the near view behind the
++// player: +0x478 goes from 0 (near) to 1 (wide), up by the constant at 0x8f3e864. Only this camera uses these constants.
++static void nhl24_bap_tune(uint64_t c) {
++    static float speed = -1.0f;
++    static int near_only;
++    if (speed < 0) {
++        const char *s = getenv("PS4_BAP_SWITCH"), *n = getenv("PS4_BAP_CLOSE");
++        speed = s ? (float)atof(s) : 7.0f;
++        if (!(speed >= 0.25f && speed <= 20.0f)) speed = 7.0f;
++        near_only = !n || atoi(n) == 1;
++        fprintf(stderr, "[camera] Be A Pro: player changes %.3gx as fast, %s\n", speed, near_only ? "near view only" : "the game's zoom");
++    }
++    float v;
++    const float step = -0.025f * speed, up = 0.0f, zero = 0.0f;
++    if (speed != 1.0f && gs_read(0x8f3e874, &v, 4) && v != step) gs_write(0x8f3e874, &step, 4);
++    float wide = 0, glide = 0;
++    gs_read(c + 0x478, &wide, 4);
++    gs_read(c + 0x3ac, &glide, 4);
++    if (near_only) {
++        if (gs_read(0x8f3e864, &v, 4) && v != up) gs_write(0x8f3e864, &up, 4);
++        if (wide != 0.0f) gs_write(c + 0x478, &zero, 4);
++    }
++    // for the log: how long each glide took and how far the view was zoomed out
++    static uint64_t from;
++    static float most;
++    static int lines;
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (wide > most) most = wide;
++    if (glide > 0 && !from) from = now;
++    if (glide <= 0 && from) {
++        if (lines++ < 200) fprintf(stderr, "[camera] moved to another player in %.0f ms, widest view since the last one %.2f\n", (double)(now - from) / 1e6, most);
++        from = 0;
++        most = 0;
++    }
++}
++static int32_t nhl24_own_camera; // the camera the game used before it was asked for another one
++// First person and zoom: what the camera and the player's place look like, to tune it from a log.
++static void nhl24_first_person_log(uint64_t c, uint64_t now) {
++    static uint64_t next;
++    static int lines, was;
++    const int cam = ps4_host_setting_camera();
++    if (cam != was) was = cam, lines = 0, next = 0;
++    if (cam < 2 || now < next || lines >= 20) return;
++    next = now + 5000000000ull, lines++;
++    float v[20], p[4];
++    if (!gs_read(c + 0x10, v, sizeof(v)) || !gs_read(c + 0x3ad0, p, sizeof(p))) return;
++    fprintf(stderr, "[camera] view %d: player %.2f %.2f %.2f, camera", cam, p[0], p[1], p[2]);
++    for (int i = 0; i < 20; i++) fprintf(stderr, " %.3g", v[i]);
++    fprintf(stderr, "\n");
++}
++
++int ps4_nhl24_bap_play; // the Be A Pro camera shows play now, not a face-off, replay or cutscene (read by ps4_pad.m)
+ static void nhl24_camera(int cam) {
+-    const uint64_t users = gs_u64(0xba19f48), var = gs_u64(0xba37f60), mgr = gs_u64(0xba27070);
+-    if (!users || !var || !mgr || gs_u64(mgr) != 0xa5d6118) return;
+-    int32_t player = -1;
+-    for (int i = 0; i < 12 && player < 0; i++) { // 6 controllers of the home team, then 6 of the away team
+-        const uint64_t u = users + (i < 6 ? 0 : 0x2a8) + 0x70ull * (i % 6);
+-        uint64_t id[2];
+-        int32_t index;
+-        if (!gs_read(u, id, sizeof(id)) || !id[1] || id[0] >= 0xffffffff00000000ull) continue;
+-        if (gs_read(u + 0x3c, &index, 4) && index >= 0 && index < 20) player = index + (i < 6 ? 0 : 20);
++    const uint64_t mgr = gs_u64(0xba27070);
++    if (!mgr || gs_u64(mgr) != 0xa5d6118) return;
++    // 12 controllers: +0 pad (-1 none), +5 the skater (0-19 home, 20-39 away, -1 none right now), +6 the side (online only)
++    int32_t player = -1, raw[3] = {-1, -1, -1};
++    for (int i = 0; i < 12 && player < 0; i++) {
++        struct { int32_t pad; int8_t b4, skater, side, b7; } c;
++        if (!gs_read(0xba479a0 + 0xf0ull * i, &c, sizeof(c))) return;
++        static int32_t seen[12][2];
++        static int told;
++        const int32_t now_raw[2] = {c.pad, (uint8_t)c.skater | (uint8_t)c.side << 8};
++        if (told < 200 && memcmp(seen[i], now_raw, sizeof(now_raw)) != 0) {
++            told++;
++            memcpy(seen[i], now_raw, sizeof(now_raw));
++            fprintf(stderr, "[camera] controller %d: pad %d skater %d side %d\n", i, c.pad, c.skater, c.side);
++        }
++        if (c.pad < 0 || c.side == 6 || c.skater < 0 || c.skater >= 40) continue; // the side is -1 in offline games
++        player = c.skater;
++        raw[0] = i, raw[1] = c.pad, raw[2] = c.side;
+     }
+-    const int32_t want = player >= 0 ? cam : 0;
+-    int32_t now = 0;
+-    if (!gs_read(var + 0x34, &now, 4) || (now != 0 && now != cam)) return;
+-    if (now != want) gs_write(var + 0x34, &want, 4);
+-    int32_t state[4] = {want, player, 0, -1}; // the override, the player, the camera in use, the Be A Pro view
+-    gs_read(mgr + 0x810, &state[2], 4);
+-    gs_read(mgr + 0x818, &state[3], 4);
+-    int followed = 0;
+-    static const uint32_t kSlots[] = {0x408, 0xac8};
+-    for (size_t i = 0; i < 2 && player >= 0; i++) {
++    int32_t use = 0, want = 0, focus[2] = {-1, -1}, view = -1, asked = 0;
++    gs_read(mgr + 0x84c, &use, 4);
++    gs_read(mgr + 0x848, &want, 4);
++    gs_read(mgr + 0x418, focus, sizeof(focus));
++    gs_read(mgr + 0x818, &view, 4);
++    gs_read(mgr + 0x810, &asked, 4);
++    if (player < 0 && focus[1] >= 0 && focus[1] < 40) player = focus[1]; // the player the game's cameras watch
++    int32_t ctx[2] = {-1, -1}; // whom the game's camera code wants to show, usually the puck carrier
++    gs_read(0xba269c0 + 0x554, ctx, sizeof(ctx));
++    static uint64_t next_ask;
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    const bool gameplay = (use >= 1 && use <= 5) || use == 8 || (use >= 11 && use <= 17) || use == 19;
++    if (gameplay && use != cam && now >= next_ask) {
++        nhl24_own_camera = use;
++        next_ask = now + 2000000000ull;
++        const int32_t v = cam;
++        const uint8_t yes = 1;
++        if (gs_write(mgr + 0x848, &v, 4)) gs_write(mgr + 0x890, &yes, 1);
++        fprintf(stderr, "[camera] asked for %d instead of %d\n", cam, use);
++    }
++    ps4_nhl24_bap_play = use == cam && cam == 6 && asked == 0 && player >= 0;
++    int following = 0;
++    static const uint32_t kSlots[] = {0xab8, 0xac0, 0xac8, 0x408};
++    for (size_t i = 0; i < sizeof(kSlots) / sizeof(kSlots[0]); i++) {
+         const uint64_t c = gs_u64(mgr + kSlots[i]);
+         int32_t p;
+         if (!c || gs_u64(c) != 0xa5d7d50 || !gs_read(c + 0x3ac8, &p, 4)) continue;
+-        followed = 1;
+-        if (p != player) gs_write(c + 0x3ac8, &player, 4);
++        following |= 1 << i;
++        const int32_t to = player >= 0 ? player : p >= 0 ? p : ctx[0] >= 0 && ctx[0] < 40 ? ctx[0] : ctx[1] >= 0 && ctx[1] < 40 ? ctx[1] : 0;
++        if (p != to) gs_write(c + 0x3ac8, &to, 4);
++        if (i == 0) {
++            nhl24_bap_tune(c);
++            if (ps4_nhl24_bap_play) nhl24_first_person_log(c, now);
++        }
+     }
+-    static int32_t last[4] = {-9, -9, -9, -9};
+-    static int lines, last_followed;
+-    if (lines < 400 && (memcmp(last, state, sizeof(state)) != 0 || followed != last_followed)) {
++    const int32_t state[10] = {use, want, asked, player, raw[0], raw[1], raw[2], focus[1], view, following};
++    static int32_t last[10] = {-9};
++    static int lines;
++    if (lines < 600 && memcmp(last, state, sizeof(state)) != 0) {
+         lines++;
+         memcpy(last, state, sizeof(state));
+-        last_followed = followed;
+-        fprintf(stderr, "[camera] override %d, player %d, game asked for %d, Be A Pro view %d, Be A Pro camera %s\n", state[0], state[1], state[2], state[3], followed ? "in use" : "not in use");
++        fprintf(stderr, "[camera] in use %d, chosen %d, cutscene %d, player %d (controller %d pad %d side %d, focus %d), view %d, Be A Pro slots %d\n",
++                state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7], state[8], state[9]);
+     }
+ }
+ 
++// The option was switched off: the game gets its own camera back.
++static void nhl24_camera_back(void) {
++    ps4_nhl24_bap_play = 0;
++    const uint64_t mgr = gs_u64(0xba27070);
++    int32_t use = 0;
++    if (!nhl24_own_camera || !mgr || gs_u64(mgr) != 0xa5d6118 || !gs_read(mgr + 0x84c, &use, 4)) return;
++    const uint8_t yes = 1;
++    if (use == 6 && gs_write(mgr + 0x848, &nhl24_own_camera, 4)) gs_write(mgr + 0x890, &yes, 1);
++    fprintf(stderr, "[camera] back to the game's camera %d\n", nhl24_own_camera);
++    nhl24_own_camera = 0;
++}
++
+ static void nhl24_game_settings(uint8_t *base, uint64_t size) {
+     static int on = -1;
+     static const char *dump;
+@@ -958,7 +1053,10 @@
+         on = 1;
+         if (gs_nwant > 2 || dump) fprintf(stderr, "[game-settings] on: %d to set%s%s\n", gs_nwant - 2, dump ? ", values go to " : "", dump ? dump : "");
+     }
+-    if (camera) nhl24_camera(camera);
++    const int ask = camera ? camera : ps4_host_setting_camera() ? 6 : 0;
++    if (ask) nhl24_camera(ask);
++    else if (nhl24_own_camera) nhl24_camera_back();
++    else ps4_nhl24_bap_play = 0;
+     const int gfx = ps4_host_setting_graphics();
+     const double scale = env_scale > 0 ? env_scale : gfx & PS4_GFX_RES_720 ? 0.6667 : gfx & PS4_GFX_RES_810 ? 0.75 : 1.0;
+     for (int w = 0; w < 2; w++) {

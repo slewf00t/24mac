@@ -41,6 +41,65 @@ enum Kit {
     }
 }
 
+// MARK: - Graphics preset (local)
+
+/// preset= and custom1..3= of data/settings/CUSA37933.cfg. The game's Settings window (⌘,) uses the same lines, so
+/// both always show the same preset. A custom preset is a number made of bits, -1 while it is empty.
+struct GraphicsPreset: Equatable {
+    var preset = 0
+    var custom = [-1, -1, -1]
+    var names = ["", "", ""]
+    /// By the stored number.
+    static let logNames = ["normal", "lofi", "custom1", "custom2", "custom3", "balanced"]
+    static var file: String { Kit.path("data/settings/CUSA37933.cfg") }
+
+    /// nil without a settings file: the game's first launch makes it (and asks for the preset).
+    static func load() -> GraphicsPreset? {
+        guard let s = try? String(contentsOfFile: file, encoding: .utf8) else { return nil }
+        var g = GraphicsPreset()
+        for line in s.split(separator: "\n") {
+            let kv = line.split(separator: "=", maxSplits: 1)
+            if kv.count == 2, ["name1", "name2", "name3"].contains(kv[0]) {
+                g.names[Int(kv[0].suffix(1))! - 1] = kv[1].trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            guard kv.count == 2, let v = Int(kv[1].trimmingCharacters(in: .whitespaces)) else { continue }
+            switch kv[0] {
+            case "preset": g.preset = logNames.indices.contains(v) ? v : 0
+            case "custom1", "custom2", "custom3": g.custom[Int(kv[0].suffix(1))! - 1] = (0...127).contains(v) && v & 96 != 96 ? v : -1
+            default: break
+            }
+        }
+        return g
+    }
+
+    /// Changes only the preset= line.
+    static func save(preset: Int) -> Bool {
+        guard let s = try? String(contentsOfFile: file, encoding: .utf8) else { return false }
+        var lines = s.components(separatedBy: "\n").filter { !$0.hasPrefix("preset=") }
+        while lines.last?.isEmpty == true { lines.removeLast() }
+        lines.append("preset=\(preset)")
+        return (try? (lines.joined(separator: "\n") + "\n").write(toFile: file, atomically: true, encoding: .utf8)) != nil
+    }
+
+    var bits: Int {
+        switch preset {
+        case 1: return 63
+        case 2...4: return max(0, custom[preset - 2])
+        case 5: return 95
+        default: return 0
+        }
+    }
+    func title(custom i: Int) -> String { names[i].isEmpty ? "Custom \(i + 1)" : names[i] }
+    var summary: String {
+        if bits == 0 { return "Full crowd and effects" }
+        let size = bits & 32 != 0 ? ["720p"] : bits & 64 != 0 ? ["810p"] : []
+        let names = ["no crowd", "no light show", "simple ice", "fast math", "compression"]
+        let s = (size + names.indices.filter { bits >> $0 & 1 == 1 }.map { names[$0] }).joined(separator: ", ")
+        return s.prefix(1).uppercased() + s.dropFirst()
+    }
+}
+
 // MARK: - App Translocation
 
 /// macOS runs a quarantined app (downloaded or copied from a download, not yet moved by Finder) from a
@@ -244,7 +303,7 @@ enum Updates {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func run(_ exe: String, _ args: [String]) -> Int32 {
+    static func run(_ exe: String, _ args: [String]) -> Int32 {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
@@ -282,6 +341,7 @@ enum Updates {
             throw InstallError("The update is incomplete (expected 24mac \(version), found \(ver.isEmpty ? "nothing" : ver)).")
         }
         _ = run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", top])
+        try? Versions.saveCurrent() // local: the build in use stays available under "Version"
         var moved: [String] = []
         do {
             for name in kitItems where fm.fileExists(atPath: top + "/" + name) {
@@ -305,6 +365,111 @@ enum Updates {
             try? fm.moveItem(atPath: Kit.path("Play NHL 24.command"), toPath: oldDir + "/Play NHL 24.command")
         }
         try? version.write(toFile: rebuildMarker, atomically: true, encoding: .utf8)
+    }
+}
+
+// MARK: - Saved versions (local)
+
+/// Before an update replaces the kit, the build in use is saved in versions/<VERSION>/: the kit files, eboot.app and
+/// .engine-built. (eboot.app is an APFS clone, so it takes no extra space until the new build differs from it.) The
+/// Ready screen can go back to any of them. Saves, settings, logs and the game folder are not part of a saved version
+/// and stay as they are. Only the newest `keep` are kept; each is about 1 GB.
+struct SavedVersion: Identifiable, Equatable {
+    let version: String
+    let date: Date
+    var id: String { version }
+}
+
+enum Versions {
+    static let keep = 3
+    static let items = Updates.kitItems + ["eboot.app", ".engine-built"]
+    static var dir: String { Kit.path("versions") }
+    static func folder(_ v: String) -> String { dir + "/" + v }
+    static func isName(_ v: String) -> Bool { !v.isEmpty && v.allSatisfy { $0.isNumber || $0 == "." } }
+
+    /// Clone first (instant, no extra space), else a normal copy.
+    private static func copy(_ from: String, _ to: String) throws {
+        if Updates.run("/bin/cp", ["-cR", from, to]) == 0 { return }
+        try? FileManager.default.removeItem(atPath: to)
+        guard Updates.run("/usr/bin/ditto", [from, to]) == 0 else {
+            throw Updates.InstallError("Could not save the current version (\((from as NSString).lastPathComponent)).")
+        }
+    }
+
+    /// The saved versions that are complete, newest first. The one in use is left out unless `includingCurrent`.
+    static func saved(includingCurrent: Bool = false) -> [SavedVersion] {
+        let fm = FileManager.default
+        var out: [SavedVersion] = []
+        for n in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where isName(n) && (includingCurrent || n != Kit.version) {
+            let f = folder(n)
+            let ver = ((try? String(contentsOfFile: f + "/VERSION", encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard ver == n, fm.isExecutableFile(atPath: f + "/24mac.app/Contents/MacOS/24mac"),
+                  fm.isExecutableFile(atPath: f + "/eboot.app/Contents/MacOS/eboot"),
+                  fm.isExecutableFile(atPath: f + "/engine/bin/ps4-recomp"),
+                  fm.fileExists(atPath: f + "/play.sh"), fm.fileExists(atPath: f + "/setup.sh") else { continue }
+            let date = ((try? fm.attributesOfItem(atPath: f))?[.creationDate] as? Date) ?? Date.distantPast
+            out.append(SavedVersion(version: n, date: date))
+        }
+        return out.sorted { Updates.isNewer($0.version, than: $1.version) }
+    }
+
+    /// Saves the build in use, if it is complete and not saved yet.
+    static func saveCurrent(prune doPrune: Bool = true) throws {
+        let fm = FileManager.default
+        let v = Kit.version
+        guard isName(v), Kit.isBuilt, fm.fileExists(atPath: Kit.path("24mac.app")), !fm.fileExists(atPath: folder(v)) else { return }
+        let tmp = dir + "/.saving-" + v
+        try? fm.removeItem(atPath: tmp)
+        try fm.createDirectory(atPath: tmp, withIntermediateDirectories: true)
+        do {
+            for name in items where fm.fileExists(atPath: Kit.path(name)) { try copy(Kit.path(name), tmp + "/" + name) }
+            try fm.moveItem(atPath: tmp, toPath: folder(v))
+        } catch {
+            try? fm.removeItem(atPath: tmp)
+            throw error
+        }
+        if doPrune { prune() }
+    }
+
+    /// Deletes the oldest saved versions beyond `keep`.
+    static func prune() {
+        for old in saved(includingCurrent: true).dropFirst(keep) where old.version != Kit.version {
+            try? FileManager.default.removeItem(atPath: folder(old.version))
+        }
+    }
+
+    /// Puts a saved version in place of the one in use (which is saved first, so you can come back to it). On any
+    /// error everything is put back. The caller restarts 24mac afterwards.
+    static func rollback(to v: String) throws {
+        let fm = FileManager.default
+        guard saved().contains(where: { $0.version == v }) else { throw Updates.InstallError("That saved version is missing or incomplete.") }
+        try saveCurrent(prune: false)
+        let src = folder(v), stage = dir + "/.swap"
+        try? fm.removeItem(atPath: stage)
+        try fm.createDirectory(atPath: stage, withIntermediateDirectories: true)
+        var moved: [String] = []
+        do {
+            for name in items where fm.fileExists(atPath: src + "/" + name) {
+                if fm.fileExists(atPath: Kit.path(name)) { try fm.moveItem(atPath: Kit.path(name), toPath: stage + "/" + name) }
+                try fm.moveItem(atPath: src + "/" + name, toPath: Kit.path(name))
+                moved.append(name)
+            }
+        } catch {
+            for name in moved.reversed() {
+                try? fm.moveItem(atPath: Kit.path(name), toPath: src + "/" + name)
+                try? fm.moveItem(atPath: stage + "/" + name, toPath: Kit.path(name))
+            }
+            if let name = items.first(where: { !moved.contains($0) && fm.fileExists(atPath: stage + "/" + $0) }) {
+                try? fm.moveItem(atPath: stage + "/" + name, toPath: Kit.path(name))
+            }
+            throw Updates.InstallError("Could not go back (\(error.localizedDescription)). Nothing was changed.")
+        }
+        if !moved.contains(".engine-built") { try? fm.removeItem(atPath: Kit.path(".engine-built")) }
+        try? fm.removeItem(atPath: stage)
+        try? fm.removeItem(atPath: src) // what is left of it: it was saved as the version before this one
+        try? fm.removeItem(atPath: Updates.rebuildMarker)
+        try? fm.removeItem(atPath: Updates.stagingDir)
+        prune()
     }
 }
 
@@ -388,6 +553,8 @@ final class Model: ObservableObject {
     @Published var failure = ""
     // play
     @Published var gameRunning = false
+    /// local: the graphics preset, shared with the game's Settings window; nil while there is no settings file
+    @Published var graphics = GraphicsPreset.load()
     @Published var note = ""
     @Published var justFinished = false
     // updates
@@ -396,6 +563,14 @@ final class Model: ObservableObject {
     @Published var updateProgress: Double?
     @Published var failedUpdate = false
     @Published var updatedTo: String?
+    /// local: older builds saved at each update, for the Version menu
+    @Published var savedVersions: [SavedVersion] = Versions.saved()
+    /// local: the Frostbite Settings sheet (the game engine's own settings, read only)
+    @Published var showFrostbite = false
+    /// write the engine's settings again on the next Play
+    @Published var recordFrostbite = false
+    /// "All Settings, Then Play…" was clicked before the first-play sheet
+    private var settingsAfterIntro = false
     /// The Changelog sheet (CHANGELOG.txt inside 24mac.app, so every update brings the new one)
     @Published var showChangelog = false
     /// The one-time "Before you play" sheet (shown on the first click of Play)
@@ -433,6 +608,7 @@ final class Model: ObservableObject {
 
     /// Decide which screen to show from the kit's state on disk.
     func refresh() {
+        savedVersions = Versions.saved()
         if !Kit.isComplete { screen = .brokenKit; return }
         if setupRunning { screen = .settingUp; return }
         if Kit.isBuilt, let g = Kit.savedGameFolder {
@@ -637,6 +813,15 @@ final class Model: ObservableObject {
         let running = (playProc?.isRunning ?? false) || ((tickCount % 3 == 0) ? gameIsRunning() : gameRunning)
         tickCount += 1
         if running != gameRunning { gameRunning = running }
+        if tickCount % 2 == 0 { // local: the preset may have been changed in the game
+            let g = GraphicsPreset.load()
+            if g != graphics { graphics = g }
+        }
+    }
+    func pickPreset(_ p: Int) {
+        guard !gameRunning else { return }
+        if !GraphicsPreset.save(preset: p) { note = "The graphics preset could not be saved." }
+        graphics = GraphicsPreset.load()
     }
     private var tickCount = 0
 
@@ -696,12 +881,16 @@ final class Model: ObservableObject {
 
     // MARK: play
 
-    func play() {
+    /// settings: the game shows its whole Settings window first and starts when that is closed
+    func play(settings: Bool = false) {
         guard !gameRunning, !setupRunning else { return }
         if !UserDefaults.standard.bool(forKey: Self.introKey) {
+            settingsAfterIntro = settings
             showPlayIntro = true // play() again from its "OK, Let's Play" button
             return
         }
+        let settings = settings || settingsAfterIntro
+        settingsAfterIntro = false
         note = ""
         justFinished = false
         let stamp = { () -> String in
@@ -709,7 +898,20 @@ final class Model: ObservableObject {
         }()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = [Kit.playScript, stamp]
+        // local: the run is named after the preset, and F12 also records the frame's draws unless it is Normal
+        graphics = GraphicsPreset.load()
+        let preset = graphics?.preset ?? 0
+        p.arguments = [Kit.playScript, preset == 0 ? stamp : GraphicsPreset.logNames[preset] + "-" + stamp]
+        var extra: [String: String] = [:]
+        if preset != 0 { extra["PS4_TRACE_ON_REPORT"] = "1" }
+        if settings { extra["PS4_SHOW_SETTINGS"] = "1" }
+        // for Frostbite Settings: the game writes its engine settings to a file (45 s after the start, then every 2 minutes, 6 times)
+        if recordFrostbite || !FileManager.default.fileExists(atPath: EngineSettings.file) {
+            try? FileManager.default.removeItem(atPath: EngineSettings.file)
+            extra["PS4_GAME_SETTINGS_DUMP"] = EngineSettings.file
+            recordFrostbite = false
+        }
+        if !extra.isEmpty { p.environment = ProcessInfo.processInfo.environment.merging(extra) { $1 } }
         p.currentDirectoryURL = Kit.dir
         let pipe = Pipe()
         p.standardOutput = pipe
@@ -890,6 +1092,33 @@ final class Model: ObservableObject {
                 relaunch()
             } catch {
                 failUpdate("The update failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Version menu: asks, then puts a saved version in place of this one and restarts 24mac.
+    func askRollback(_ v: String) {
+        guard !gameRunning, !gameIsRunning(), !setupRunning else {
+            alert("Quit NHL 24 first.", "24mac can't change versions while the game is running.")
+            return
+        }
+        let a = NSAlert()
+        a.messageText = "Go back to 24mac \(Updates.shown(v))?"
+        a.informativeText = "24mac and the game go back to how they were in that version, and 24mac restarts. The version you have now is saved here too, so you can come back to it. Your saves, settings and game folder are kept. A newer version may have added settings that an older one ignores."
+        a.addButton(withTitle: "Go Back")
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        updateStatus = "Going back to 24mac \(Updates.shown(v))…"
+        updateProgress = nil
+        screen = .updating
+        Task {
+            do {
+                try await Task.detached { try Versions.rollback(to: v) }.value
+                updateStatus = "Restarting 24mac…"
+                relaunch()
+            } catch {
+                alert("Couldn't go back.", error.localizedDescription)
+                refresh()
             }
         }
     }
@@ -1320,6 +1549,30 @@ struct ReadyView: View {
                 .disabled(m.gameRunning)
                 Spacer()
             }
+            VStack(spacing: 4) {
+                if let g = m.graphics { // no settings file before the first launch: the game asks for the preset then
+                    Picker("Graphics:", selection: Binding(get: { g.preset }, set: { m.pickPreset($0) })) {
+                        Text("Normal (default)").tag(0)
+                        Text("Balanced: 810p").tag(5)
+                        Text("Lofi: 720p, most fps").tag(1)
+                        if g.custom.contains(where: { $0 >= 0 }) {
+                            Divider()
+                            ForEach(0..<3, id: \.self) { i in
+                                if g.custom[i] >= 0 || g.preset == i + 2 { Text(g.title(custom: i)).tag(i + 2) }
+                            }
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                    .disabled(m.gameRunning)
+                    .help("The same preset as in the game's Settings. To make your own setup, press ⌘, in the game and change the options under Graphics. Your saves are the same in all of them.")
+                    Text(g.summary).font(.caption).foregroundStyle(.secondary)
+                }
+                Button("All Settings, Then Play…") { m.play(settings: true) }
+                    .disabled(m.gameRunning)
+                    .help("Opens the game's whole Settings window before NHL 24 starts. The game starts when you close it. In the game, ⌘, opens the same window.")
+            }
+            .frame(maxWidth: .infinity)
             if m.gameRunning {
                 HStack {
                     Spacer()
@@ -1360,6 +1613,27 @@ struct ReadyView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            HStack {
+                Spacer()
+                Picker("Version:", selection: Binding(get: { Kit.version }, set: { if $0 != Kit.version { m.askRollback($0) } })) {
+                    Text(Updates.shown(Kit.version) + " (in use)").tag(Kit.version)
+                    if !m.savedVersions.isEmpty {
+                        Divider()
+                        ForEach(m.savedVersions) { v in
+                            Text("Go back to " + Updates.shown(v.version) + " (" + v.date.formatted(date: .abbreviated, time: .omitted) + ")").tag(v.version)
+                        }
+                    }
+                }
+                .pickerStyle(.menu)
+                .fixedSize()
+                .disabled(m.gameRunning)
+                .help("24mac saves the version you have each time it updates, so you can go back to an older one if a new version doesn't work for you. The newest \(Versions.keep) are kept, about 1 GB each. Your saves are the same in all of them.")
+                Spacer()
+            }
+            if m.savedVersions.isEmpty {
+                Text("Older versions show up here after your next update.")
+                    .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+            }
             if Updates.enabled && m.update == nil {
                 HStack {
                     Spacer()
@@ -1378,6 +1652,8 @@ struct ReadyView: View {
             HStack {
                 Button("Changelog") { m.showChangelog = true }
                     .help("What changed in each 24mac version")
+                Button("Frostbite Settings") { m.showFrostbite = true }
+                    .help("The settings inside the game's Frostbite engine, with the values from your own game")
                 Button("Open Logs Folder") { m.openLogs() }
                 Button("Make Report Zip") { m.makeReportZip() }
                     .help("Packs your newest game log and F12 screenshots into a zip and shows it in Finder. Nothing is sent: you send the zip yourself, e.g. on Discord.")
@@ -1456,6 +1732,184 @@ struct ChangelogView: View {
     }
 }
 
+// MARK: - Frostbite Settings (local)
+
+/// The settings of the Frostbite engine inside NHL 24. 24mac ships only the short explanations below; the full list and
+/// the values come from a file the user's own game writes while it runs (PS4_GAME_SETTINGS_DUMP).
+struct EngineSettings {
+    struct Item: Identifiable {
+        let group: String, name: String
+        var type = ""
+        var values: [String] = []
+        var id: String { group + "." + name }
+        var note: String? { EngineSettings.notes[id] }
+        var shown: String {
+            values.map { type == "Boolean" ? ($0 == "0" ? "Off" : "On") : $0 }.joined(separator: " / ")
+        }
+    }
+    static var file: String { Kit.path("data/frostbite-settings.txt") }
+
+    /// Every setting in file order; without a file only the explained ones, without values.
+    static func load() -> (items: [Item], recorded: Date?) {
+        guard let d = FileManager.default.contents(atPath: file) else { return (explained, nil) }
+        var items: [Item] = [], at: [String: Int] = [:]
+        for line in String(decoding: d, as: UTF8.self).split(separator: "\n") {
+            // Group.Name = value (Type)
+            guard !line.hasPrefix("["), !line.hasPrefix("#"), let eq = line.range(of: " = "),
+                  let dot = line[..<eq.lowerBound].firstIndex(of: "."),
+                  let open = line.range(of: " (", options: .backwards), open.lowerBound >= eq.upperBound, line.hasSuffix(")") else { continue }
+            let group = String(line[..<dot]), name = String(line[line.index(after: dot)..<eq.lowerBound])
+            guard !group.isEmpty, !name.isEmpty else { continue }
+            let value = String(line[eq.upperBound..<open.lowerBound])
+            let i: Int
+            if let known = at[group + "." + name] { i = known } else {
+                i = items.count
+                at[group + "." + name] = i
+                items.append(Item(group: group, name: name, type: String(line[open.upperBound...].dropLast())))
+            }
+            if value != "?", !items[i].values.contains(value) { items[i].values.append(value) }
+        }
+        if items.isEmpty { return (explained, nil) }
+        let date = (try? FileManager.default.attributesOfItem(atPath: file))?[.modificationDate] as? Date
+        return (items, date)
+    }
+
+    static var explained: [Item] {
+        notes.keys.sorted().map { k in
+            let p = k.split(separator: ".", maxSplits: 1)
+            return Item(group: String(p[0]), name: String(p[1]))
+        }
+    }
+
+    static let notes: [String: String] = [
+        "GameRenderSettings.ResolutionScale": "How big the 3D picture is drawn before it is scaled up to 1080p: 1 = 1080p, 0.75 = 810p, 0.667 = 720p. 24mac's Game resolution option sets this one. It gives the most fps.",
+        "GameRenderSettings.ResolutionScaleMin": "The smallest size dynamic resolution may use. 24mac sets it together with ResolutionScale.",
+        "GameRenderSettings.DynamicResolutionScaleEnable": "Lets the engine lower the resolution by itself when a frame takes too long. In our recordings NHL 24 had it on in menus and off during play.",
+        "GameRenderSettings.DynamicResolutionScaleTargetTime": "The frame time, in milliseconds, dynamic resolution aims for. 33.3 is 30 fps, 16.7 is 60 fps.",
+        "GameRenderSettings.VsyncEnable": "The engine's own wait for the screen. 24mac shows the picture itself; use its Frame sync option instead.",
+        "GameRenderSettings.ForceFov": "Forces one field of view for every camera. -1 means off.",
+        "GameRenderSettings.FovMultiplier": "Widens or narrows the field of view. 1 is normal.",
+        "GameRenderSettings.LetterboxEnabled": "The engine's own black bars, as in films.",
+        "GameRenderSettings.EnabledLetterboxScale": "How much of the picture's height is left when the engine's black bars are on.",
+        "GameRenderSettings.FrameSynthesis": "By its name, a switch for made-up in-between frames. It is off in NHL 24; we have not tried it.",
+        "GameRenderSettings.EdgeModelLodScale": "How soon models switch to simpler versions with distance.",
+        "WorldRenderSettings.LocalPlanarReflectionEnable": "Mirror reflections, such as the players and boards in the ice.",
+        "WorldRenderSettings.LocalPlanarReflectionViewScale": "The size of the ice reflection picture. NHL 24 already uses only 0.2, a fifth of the full size.",
+        "WorldRenderSettings.LocalPlanarReflectionSupersampleEnable": "Extra smoothing of the ice reflection.",
+        "WorldRenderSettings.RinkGlassReflectionsViewScale": "The size of the reflections in the rink glass. In our recordings 0 (off) during play and larger elsewhere.",
+        "WorldRenderSettings.PostProcessAntialiasingMode": "Which method smooths jagged edges.",
+        "WorldRenderSettings.TemporalAAQuality": "The quality of the edge smoothing that mixes several frames.",
+        "WorldRenderSettings.TemporalAAPostSharpeningAmount": "Sharpening after the edge smoothing.",
+        "WorldRenderSettings.MotionBlurEnable": "Blur on things that move fast.",
+        "WorldRenderSettings.MotionBlurScale": "How strong the motion blur is.",
+        "WorldRenderSettings.ShadowmapResolution": "The size of the main shadow picture. Bigger means sharper shadows.",
+        "WorldRenderSettings.ShadowmapQuality": "How softly shadow edges are filtered.",
+        "WorldRenderSettings.PlanarShadowmapResolutionX": "The width of the shadow picture for flat surfaces. Shadows turned out to be cheap on the Mac we measured.",
+        "WorldRenderSettings.PlanarShadowmapResolutionY": "The height of the shadow picture for flat surfaces.",
+        "WorldRenderSettings.OcclusionCullingEnable": "Skips things hidden behind others. Turning it off should only cost fps.",
+        "GlobalPostProcessSettings.BloomEnable": "The glow around bright lights.",
+        "GlobalPostProcessSettings.VignetteEnable": "Darker corners, like a camera lens.",
+        "GlobalPostProcessSettings.FilmGrainEnable": "Fine noise over the picture, like film.",
+        "GlobalPostProcessSettings.DynamicAOEnable": "Soft contact shadows where surfaces meet, such as skates on ice.",
+        "GlobalPostProcessSettings.DynamicAOHalfResEnable": "Draws those contact shadows at half size, which should be faster.",
+        "GlobalPostProcessSettings.DofMethod": "Which method blurs the background in close-ups.",
+        "MeshSettings.GlobalLodScale": "How soon all models switch to simpler versions with distance.",
+        "CrowdSettings.LodScale": "How soon fans switch to simpler versions. The engine has no on/off switch for the crowd, so 24mac skips drawing it.",
+        "ShaderSystemSettings.ForceMaxAnisotropy": "Forces how sharp textures stay at flat angles, such as ice markings far away. -1 means off.",
+    ]
+}
+
+/// What the Frostbite Settings sheet shows (an object, because @State needs Xcode with newer SDKs)
+@MainActor final class FrostbiteList: ObservableObject {
+    @Published var items: [EngineSettings.Item] = []
+    @Published var recorded: Date?
+    @Published var search = ""
+    @Published var group = ""
+    @Published var onlyExplained = true
+
+    var found: [EngineSettings.Item] {
+        items.filter { i in
+            (group.isEmpty || i.group == group) && (!onlyExplained || i.note != nil) &&
+                (search.isEmpty || i.id.localizedCaseInsensitiveContains(search) || (i.note ?? "").localizedCaseInsensitiveContains(search))
+        }
+    }
+    var groups: [String] { Array(Set(items.map(\.group))).sorted() }
+    func load() async {
+        let r = await Task.detached { EngineSettings.load() }.value
+        items = r.items
+        recorded = r.recorded
+    }
+}
+
+struct FrostbiteView: View {
+    @EnvironmentObject var m: Model
+    @StateObject private var h = FrostbiteList()
+
+    var body: some View {
+        let list = h.found
+        let recorded = h.recorded
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Frostbite Settings", systemImage: "snowflake").font(.title3.bold())
+            Text("NHL 24 runs on EA's Frostbite engine. These are the engine's own settings, to look at only: nothing here can be changed. The short explanations are ours, from testing and from the names, not from EA.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                TextField("Search, for example shadow", text: $h.search).textFieldStyle(.roundedBorder)
+                Picker("Show:", selection: $h.onlyExplained) {
+                    Text("Explained settings").tag(true)
+                    Text("All settings").tag(false)
+                }
+                .fixedSize()
+                .disabled(recorded == nil)
+                Picker("Group:", selection: $h.group) {
+                    Text("All groups").tag("")
+                    Divider()
+                    ForEach(h.groups, id: \.self) { Text($0).tag($0) }
+                }
+                .frame(maxWidth: 230)
+            }
+            List(list) { i in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(i.name).font(.body.weight(.medium))
+                        Text(i.group).font(.caption).foregroundStyle(.tertiary)
+                        Spacer()
+                        if !i.values.isEmpty {
+                            Text(i.shown).font(.system(.callout, design: .monospaced)).lineLimit(1)
+                                .help(i.values.count > 1 ? "The game changed this value while you played." : i.type)
+                        }
+                    }
+                    if let n = i.note {
+                        Text(n).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .textSelection(.enabled)
+                .padding(.vertical, 2)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay { if list.isEmpty { Text("Nothing found").foregroundStyle(.secondary) } }
+            HStack {
+                if let r = recorded {
+                    Text("\(list.count) of \(h.items.count) settings. Values from your game, \(r.formatted(date: .abbreviated, time: .shortened)).")
+                    if m.recordFrostbite { Text("New values on the next Play.") } else {
+                        Button("Record Again") { m.recordFrostbite = true }
+                            .buttonStyle(.link).disabled(m.gameRunning)
+                            .help("The next time you click Play, the game writes the values again. Play a match for a few minutes to get the values used on the ice.")
+                    }
+                } else {
+                    Text("Play a match for a few minutes, then open this again: your game fills in the full list with its values.")
+                }
+                Spacer()
+                Button("Close") { m.showFrostbite = false }.keyboardShortcut(.defaultAction)
+            }
+            .font(.callout).foregroundStyle(.secondary)
+        }
+        .padding(24)
+        .frame(width: 820, height: 600)
+        .task { await h.load() }
+    }
+}
+
 struct GameMissingView: View {
     @EnvironmentObject var m: Model
     let path: String
@@ -1514,6 +1968,7 @@ struct TwentyFourMacApp: App {
         Window("24mac", id: "main") {
             ContentView().environmentObject(model)
                 .sheet(isPresented: $model.showChangelog) { ChangelogView().environmentObject(model) }
+                .sheet(isPresented: $model.showFrostbite) { FrostbiteView().environmentObject(model) }
                 .sheet(isPresented: $model.showPlayIntro) { PlayIntroView().environmentObject(model) }
         }
         .windowResizability(.contentSize)
@@ -1521,6 +1976,7 @@ struct TwentyFourMacApp: App {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { Model.shared.checkForUpdates(manual: true) }
                 Button("Changelog") { Model.shared.showChangelog = true }
+                Button("Frostbite Settings") { Model.shared.showFrostbite = true }
             }
         }
     }

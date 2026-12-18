@@ -63,7 +63,7 @@ LOG=logs/run-$NAME.log
 if [ -n "$HANGHUNT" ]; then
   export PS4_GNM_ENCODER_STATUS=1 PS4_GNM_GPU_TIMEOUT=${PS4_GNM_GPU_TIMEOUT:-20000}; FREEZE_S=${FREEZE_S:-25}
 fi
-# The ice fix is built into the runtime (FIX 22; PS4_NHL24_ICE_FIX=0 turns it off). Hand-edited shaders
+# The ice fix is built into the runtime (FIX 22), off since fix 42 (PS4_NHL24_ICE_FIX=1 turns it on). Hand-edited shaders
 # (debugging only): PS4_GNM_MSL_OVERRIDE=<dir>.
 # Bug reports: F12 (or Cmd+P) in the game saves a screenshot in reports/shots-NAME and marks the log.
 # 24mac's "Make Report Zip" packs them with the log; nothing is sent anywhere.

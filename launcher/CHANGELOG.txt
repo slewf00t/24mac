@@ -1,3 +1,54 @@
+24mac 26.12.17 r1 (2026-12-17)
+New
+- Version menu: 24mac keeps the last 3 versions it had. Pick
+  "Version:" in the 24mac window to go back to an older one
+  (your game folder, settings and saves are not touched).
+  Older versions appear after your next update.
+- Settings change at once while you play, in tabs (Cmd+,).
+- Camera: "BAP Fixed (Standard)" keeps the Be A Pro camera in
+  Play Now. "Fixed w/ Camera Control": hold the left trigger and
+  use the right stick to turn the view. A "Distance" menu sets
+  how many meters away, and "Field of view" widens or narrows it.
+  "First person" is experimental.
+- Fixed the left trigger spin, and removed all right stick press
+  camera settings.
+Changed
+- Play Now keeps the game's own team choice (the real schedule
+  now only fills the main menu tile).
+
+24mac 26.12.15 r1 (2026-12-15)
+New
+- Graphics presets: Normal, Balanced, Lofi and Custom. Pick one
+  under "Graphics" in 24mac, or in the settings (Cmd+, while
+  playing).
+  - Normal (default): the game's full look, as before.
+  - Balanced (beta): most of Lofi's fps with a sharper picture.
+    The game draws at 810p, without the crowd and the light show,
+    with simpler ice reflections and faster graphics options.
+  - Lofi (beta): the same at 720p, for slower Macs and Macs
+    without a fan.
+  - Custom: three setups of your own. Change any option under
+    Graphics and 24mac keeps it as a custom setup; Save As...
+    gives it a name.
+- "All Settings, Then Play..." in 24mac opens the whole settings
+  window before the game starts.
+- Frostbite Settings in 24mac: look at about 3,000 settings inside
+  the game's engine, with the values from your own game and short
+  explanations of the interesting ones. To look at only. The game
+  writes the list during your next game (a tiny stutter every two
+  minutes, that one time).
+- Game resolution setting: Full, 810p or 720p. Changes at once.
+- Picture size setting: black bars, fill the screen (crops the
+  sides) or stretch.
+- Frame sync setting: Vsync (default) or Mailbox (no fps limit;
+  runs hotter).
+- Every setting explains itself when you point at it.
+- With the crowd hidden, F12 also records what the game was drawing,
+  so leftover fans can be found. Please report them.
+Includes engine changes: 24mac rebuilds the game after the update
+(a minute to about 10). The first start with a new preset prepares
+its own shaders, so the first games can stutter.
+
 24mac 26.12.11 r1 (2026-12-11)
 New
 - Play Now starts with your favorite team's next real NHL game this

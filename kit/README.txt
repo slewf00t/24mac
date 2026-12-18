@@ -7,6 +7,10 @@ No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
 
+New in 26.12.17 r1: camera options, instant settings and a version menu (older 24mac versions are kept, pick one in the window to go back). Also from 26.12.15 r1: graphics presets. Normal is the game as before; Balanced (810p) and Lofi (720p) trade looks
+for fps on slower Macs (both beta); Custom keeps your own setups, with names. All settings can be opened before the
+game starts, "Frostbite Settings" shows the settings inside the game's engine, and there are new options for
+game resolution, picture size and frame sync.
 New in 26.12.11 r1: Play Now starts with your favorite team's next real NHL game, and the main menu's message
 box shows what's new plus today's and tomorrow's NHL games (24mac downloads the NHL's public schedule; setting
 "Real NHL schedule", Cmd+, while playing). Metal 4 is no longer marked experimental.
@@ -69,6 +73,15 @@ PLAYING
 Open 24mac.app and click "Play".
 
 - Quit the game with Cmd+Q.
+- Graphics: choose a preset in 24mac, or press Cmd+, while the game runs (some options need a restart):
+    Normal      the game's full look (default)
+    Balanced    more fps with a fairly sharp picture: 810p, no crowd or light show, simpler ice (beta)
+    Lofi        the most fps, for slower Macs: the same at 720p (beta)
+    Custom      three setups of your own: change any option under Graphics and it is kept; Save As... names it
+  About 30 fps in cutscenes is normal.
+- To change settings before the game starts, click "All Settings, Then Play..." in 24mac.
+- Frostbite Settings (in 24mac) lists the settings inside the game's engine, to look at only. The values come
+  from your own game: play for a few minutes, then open it.
 - Language: the game uses your Mac's language (English if the game doesn't have it). To pick
   another, press Cmd+, while the game runs, choose the Language, then quit and start it again.
 - Controllers (DualShock 4, DualSense, Xbox, 8BitDo...) work over Bluetooth or USB.
