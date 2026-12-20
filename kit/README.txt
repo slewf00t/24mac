@@ -7,7 +7,7 @@ No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
 
-New in 26.12.17 r1: camera options, instant settings and a version menu (older 24mac versions are kept, pick one in the window to go back). Also from 26.12.15 r1: graphics presets. Normal is the game as before; Balanced (810p) and Lofi (720p) trade looks
+New in 26.12.20 r1: the Immersive 3rd Person camera (you turn the view yourself with X and B), a 2nd Camera Toggle, a Frostbite tab in Settings, and a Version menu in the 24mac window to go back to an older version or delete old ones. Earlier: camera options, instant settings and graphics presets. Normal is the game as before; Balanced (810p) and Lofi (720p) trade looks
 for fps on slower Macs (both beta); Custom keeps your own setups, with names. All settings can be opened before the
 game starts, "Frostbite Settings" shows the settings inside the game's engine, and there are new options for
 game resolution, picture size and frame sync.

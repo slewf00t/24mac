@@ -12,6 +12,8 @@ swiftc -O -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 \
 rm -rf "${APP:?}"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 mv "$TMP/24mac" "$APP/Contents/MacOS/24mac"
+cp "$HERE/ChristmasRink.png" "$APP/Contents/Resources/"
+cp "$HERE/Immersive-3rd-Person.png" "$APP/Contents/Resources/"
 cp "$HERE/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$HERE/CHANGELOG.txt" "$APP/Contents/Resources/CHANGELOG.txt"
 cat > "$APP/Contents/Info.plist" <<EOF

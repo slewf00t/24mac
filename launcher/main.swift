@@ -148,7 +148,7 @@ enum Translocation {
 }
 
 /// APP_VER from <folder>/sce_sys/param.sfo (same parser as setup.sh).
-func appVersion(of folder: String) -> String? {
+func appVersion(of folder: String, field: String = "APP_VER") -> String? {
     guard let d = FileManager.default.contents(atPath: folder + "/sce_sys/param.sfo"), d.count >= 20 else { return nil }
     let b = [UInt8](d)
     func u16(_ o: Int) -> Int { o + 2 <= b.count ? Int(b[o]) | Int(b[o + 1]) << 8 : 0 }
@@ -160,7 +160,7 @@ func appVersion(of folder: String) -> String? {
         let ko = u16(e), ln = u32(e + 4), dof = u32(e + 12)
         var k = kt + ko, key = [UInt8]()
         while k < b.count, b[k] != 0 { key.append(b[k]); k += 1 }
-        if String(decoding: key, as: UTF8.self) == "APP_VER" {
+        if String(decoding: key, as: UTF8.self) == field {
             let s = dt + dof
             guard s >= 0, s + ln <= b.count else { return nil }
             return String(decoding: b[s..<s + ln].filter { $0 != 0 }, as: UTF8.self)
@@ -432,6 +432,22 @@ enum Versions {
     }
 
     /// Deletes the oldest saved versions beyond `keep`.
+    /// Disk space the saved versions use, e.g. "1.2 GB" (clones share space, so this can be more than is freed).
+    static func sizeText() -> String {
+        let p = Process(); let out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/du"); p.arguments = ["-sk", dir]
+        p.standardOutput = out; p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+        let kb = Double((String(data: data, encoding: .utf8) ?? "").split(whereSeparator: { $0 == "\t" || $0 == " " }).first ?? "") ?? 0
+        return ByteCountFormatter.string(fromByteCount: Int64(kb * 1024), countStyle: .file)
+    }
+
+    /// Removes every saved version except the one in use.
+    static func deleteAll() {
+        for v in saved() { try? FileManager.default.removeItem(atPath: folder(v.version)) }
+    }
+
     static func prune() {
         for old in saved(includingCurrent: true).dropFirst(keep) where old.version != Kit.version {
             try? FileManager.default.removeItem(atPath: folder(old.version))
@@ -565,6 +581,8 @@ final class Model: ObservableObject {
     @Published var updatedTo: String?
     /// local: older builds saved at each update, for the Version menu
     @Published var savedVersions: [SavedVersion] = Versions.saved()
+    /// height of the main screen content, so the window fits it
+    @Published var bodyHeight: CGFloat = 0
     /// local: the Frostbite Settings sheet (the game engine's own settings, read only)
     @Published var showFrostbite = false
     /// write the engine's settings again on the next Play
@@ -657,7 +675,7 @@ final class Model: ObservableObject {
 
     // MARK: folder
 
-    func chooseFolder() {
+    func chooseFolder(forPlay: Bool = false) {
         let panel = NSOpenPanel()
         panel.title = "Choose your NHL 24 game folder"
         panel.message = "Choose the extracted NHL 24 folder (CUSA37933, version 1.60): the one with eboot.bin and sce_sys inside."
@@ -665,8 +683,27 @@ final class Model: ObservableObject {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        if let g = gameFolder { panel.directoryURL = URL(fileURLWithPath: g).deletingLastPathComponent() }
-        if panel.runModal() == .OK, let url = panel.url { setFolder(url.path) }
+        if let g = gameFolder ?? Kit.savedGameFolder { panel.directoryURL = URL(fileURLWithPath: g).deletingLastPathComponent() }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if !forPlay { setFolder(url.path); return }
+        guard !gameRunning, !setupRunning, !editingSettings, !gameIsRunning() else { return }
+        do {
+            guard appVersion(of:url.path,field:"TITLE_ID")=="CUSA37933",
+                  appVersion(of:url.path)=="01.60",
+                  (try? url.appendingPathComponent("eboot.bin").resourceValues(forKeys:[.isRegularFileKey]).isRegularFile)==true,
+                  FileManager.default.isReadableFile(atPath:url.appendingPathComponent("eboot.bin").path) else {
+                throw NSError(domain:"24mac",code:1,userInfo:[NSLocalizedDescriptionKey:"Select the extracted NHL 24 folder (CUSA37933, version 1.60) containing eboot.bin and sce_sys."])
+            }
+            try (url.path+"\n").write(toFile:Kit.path(".game-folder"),atomically:true,encoding:.utf8)
+            setFolder(url.path)
+            note=""
+            screen = .ready
+        } catch {
+            let alert=NSAlert()
+            alert.messageText="Game location unchanged"
+            alert.informativeText=error.localizedDescription
+            alert.runModal()
+        }
     }
 
     func setFolder(_ path: String) {
@@ -805,7 +842,10 @@ final class Model: ObservableObject {
     }
 
     /// Every second: elapsed time, build progress from setup.log, and whether the game runs.
+    @Published private(set) var christmas = christmasTheme()
     func tick() {
+        let holiday = christmasTheme()
+        if christmas != holiday { christmas = holiday }
         if setupRunning {
             elapsed = Date().timeIntervalSince(setupStart)
             if phase.contains("NHL 24 for this Mac") { readProgress() }
@@ -881,9 +921,34 @@ final class Model: ObservableObject {
 
     // MARK: play
 
+    @Published var showingGuide = false
+    @Published var editingSettings = false
+    func openGameSettings() {
+        guard !gameRunning, !setupRunning, !editingSettings else { return }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: Kit.eboot)
+        task.currentDirectoryURL = Kit.dir
+        var env = ProcessInfo.processInfo.environment
+        env["PS4_SHOW_SETTINGS"]="1"
+        env["MAC24_SETTINGS_ONLY"]="1"
+        env["PS4RECOMP_DATA_DIR"]=Kit.path("data")
+        env["PS4_APP_DIR"]=gameFolder ?? Kit.savedGameFolder
+        task.environment=env
+        task.terminationHandler = { task in
+            DispatchQueue.main.async {
+                self.editingSettings=false
+                self.graphics=GraphicsPreset.load()
+                if task.terminationStatus != 0 { self.note="Settings closed unexpectedly." }
+                NSApp.activate(ignoringOtherApps:true)
+            }
+        }
+        do { editingSettings=true; try task.run() }
+        catch { editingSettings=false; note=error.localizedDescription }
+    }
+
     /// settings: the game shows its whole Settings window first and starts when that is closed
     func play(settings: Bool = false) {
-        guard !gameRunning, !setupRunning else { return }
+        guard !gameRunning, !setupRunning, !editingSettings else { return }
         if !UserDefaults.standard.bool(forKey: Self.introKey) {
             settingsAfterIntro = settings
             showPlayIntro = true // play() again from its "OK, Let's Play" button
@@ -1097,6 +1162,24 @@ final class Model: ObservableObject {
     }
 
     /// Version menu: asks, then puts a saved version in place of this one and restarts 24mac.
+    func askDeleteOldVersions() {
+        guard !gameRunning, !gameIsRunning(), !setupRunning else {
+            alert("Quit NHL 24 first.", "24mac can't delete versions while the game is running.")
+            return
+        }
+        let n = savedVersions.count
+        let a = NSAlert()
+        a.messageText = "Delete \(n) older version\(n == 1 ? "" : "s") of 24mac?"
+        let size = Versions.sizeText()
+        a.informativeText = "If the version you have now works well for you, you can delete the older ones to save disk space\(size.isEmpty ? "" : " (they use up to \(size))"). You will not be able to go back to them. The version in use is kept, and your saves and settings are not touched."
+        a.addButton(withTitle: "Delete Older Versions")
+        a.addButton(withTitle: "Cancel")
+        a.buttons.first?.hasDestructiveAction = true
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        Versions.deleteAll()
+        savedVersions = Versions.saved()
+    }
+
     func askRollback(_ v: String) {
         guard !gameRunning, !gameIsRunning(), !setupRunning else {
             alert("Quit NHL 24 first.", "24mac can't change versions while the game is running.")
@@ -1251,9 +1334,18 @@ final class Model: ObservableObject {
     }
 }
 
+func christmasTheme(on date: Date = Date(), zone: TimeZone = .autoupdatingCurrent) -> Bool {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = zone
+    let parts = calendar.dateComponents([.month, .day], from: date)
+    return parts.month == 12 && (parts.day ?? 31) <= 25
+}
+
 // MARK: - Views
 
 struct Header: View {
+    let holiday: Bool
+    private static let rink = Bundle.main.url(forResource:"ChristmasRink", withExtension:"png").flatMap { NSImage(contentsOf:$0) }
     var body: some View {
         HStack(spacing: 14) {
             Image(nsImage: NSApp.applicationIconImage)
@@ -1263,9 +1355,21 @@ struct Header: View {
                 Text("NHL 24 on your Mac" + (Kit.version.isEmpty ? "" : "  ·  v\(Updates.shown(Kit.version))"))
                     .foregroundStyle(.secondary)
             }
-            Spacer()
+            Spacer(minLength:0)
+            if holiday, let rink = Self.rink {
+                Image(nsImage:rink).resizable().interpolation(.high).scaledToFit()
+                    .frame(width:324,height:108)
+                    .mask(LinearGradient(stops:[.init(color:.clear,location:0),.init(color:.black,location:0.17),.init(color:.black,location:1)],startPoint:.leading,endPoint:.trailing))
+                    .clipShape(RoundedRectangle(cornerRadius:15))
+                    .accessibilityLabel("Santa holds a hockey stick and says “Ho-Ho-Hockey!”")
+            }
         }
     }
+}
+
+struct BodyHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 struct ContentView: View {
@@ -1273,7 +1377,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Header()
+            Header(holiday:m.christmas)
             Divider()
             // scrolls instead of cutting text off when it wraps to more lines (small screens, larger text)
             ScrollView {
@@ -1291,14 +1395,25 @@ struct ContentView: View {
                 .padding(.horizontal, 6)
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
+                .background(GeometryReader { g in Color.clear.preference(key: BodyHeightKey.self, value: g.size.height) })
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .frame(height: scrollHeight)
+            .onPreferenceChange(BodyHeightKey.self) { h in DispatchQueue.main.async { if abs(m.bodyHeight - h) > 1 { m.bodyHeight = h } } }
         }
         .padding(32)
-        .frame(width: 680, height: showsBanner ? 660 : 580)
+        .frame(width: 680)
+        .background(LinearGradient(colors:m.christmas ? [Color(red:0.025,green:0.19,blue:0.19),Color(red:0.03,green:0.085,blue:0.15),Color(red:0.09,green:0.035,blue:0.08)] : [Color(red:0.07,green:0.11,blue:0.17),Color(red:0.035,green:0.055,blue:0.09)],startPoint:.topLeading,endPoint:.bottomTrailing))
+        .preferredColorScheme(.dark)
     }
 
     var showsBanner: Bool { m.update != nil && (m.screen == .ready || m.screen == .welcome) }
+
+    /// the window fits its text: as tall as the content, up to the screen (then it scrolls)
+    var scrollHeight: CGFloat {
+        let room = (NSScreen.main?.visibleFrame.height ?? 800) - 250 // the title, the divider and the padding around
+        return max(120, min(m.bodyHeight > 0 ? m.bodyHeight : 380, room))
+    }
 }
 
 /// "Update available" box, on the welcome and ready screens.
@@ -1518,101 +1633,68 @@ struct FailedView: View {
     }
 }
 
-struct ReadyView: View {
+struct ImmersiveFeature: View {
     @EnvironmentObject var m: Model
-
+    private static let art = Bundle.main.url(forResource: "Immersive-3rd-Person", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+    private var diagram: some View {
+        Image(nsImage: Self.art ?? NSApp.applicationIconImage)
+            .resizable().interpolation(.high).scaledToFit()
+            .accessibilityLabel("Left and right face buttons turn the camera. D-pad left changes defensive lines and D-pad right changes offensive lines. The left menu button (View) toggles the second camera.")
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            UpdateBanner()
-            if m.justFinished {
-                VStack(spacing: 4) {
-                    Label(m.updatedTo.map { "Updated to 24mac \(Updates.shown($0))!" } ?? "Setup is done! NHL 24 is ready.",
-                          systemImage: "checkmark.circle.fill")
-                        .font(.title3.bold()).foregroundStyle(.green)
-                    Text(m.updatedTo != nil ? "Click Play below to start." :
-                            "Click Play below to start. From now on, just open 24mac and click Play.")
-                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
+        Button { m.showingGuide = true } label: {
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("NEW IN THIS VERSION").tracking(1.4).font(.system(size:10,weight:.bold)).foregroundStyle(.cyan)
+                    Text("Immersive 3rd Person").font(.system(size:21,weight:.bold)).lineLimit(1).minimumScaleFactor(0.88)
+                    Text("Scan the ice with the face buttons.\nRequires Skill Stick.").font(.system(size:13)).foregroundStyle(.white.opacity(0.8)).fixedSize(horizontal:false,vertical:true)
+                    Label("View controls",systemImage:"arrow.up.left.and.arrow.down.right").font(.headline).foregroundStyle(.cyan).padding(.top,5)
+                }.padding(.leading,18).frame(width:254,alignment:.leading)
+                diagram.frame(maxWidth:.infinity)
             }
-            Spacer()
-            HStack {
-                Spacer()
-                Button(action: { m.play() }) {
-                    Label(m.gameRunning ? "NHL 24 is running" : "Play", systemImage: m.gameRunning ? "hockey.puck.fill" : "play.fill")
-                        .font(.title2.bold())
-                        .frame(width: 280, height: 44)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .keyboardShortcut(.defaultAction)
-                .disabled(m.gameRunning)
-                Spacer()
-            }
-            VStack(spacing: 4) {
-                if let g = m.graphics { // no settings file before the first launch: the game asks for the preset then
-                    Picker("Graphics:", selection: Binding(get: { g.preset }, set: { m.pickPreset($0) })) {
-                        Text("Normal (default)").tag(0)
-                        Text("Balanced: 810p").tag(5)
-                        Text("Lofi: 720p, most fps").tag(1)
-                        if g.custom.contains(where: { $0 >= 0 }) {
-                            Divider()
-                            ForEach(0..<3, id: \.self) { i in
-                                if g.custom[i] >= 0 || g.preset == i + 2 { Text(g.title(custom: i)).tag(i + 2) }
-                            }
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .fixedSize()
-                    .disabled(m.gameRunning)
-                    .help("The same preset as in the game's Settings. To make your own setup, press ⌘, in the game and change the options under Graphics. Your saves are the same in all of them.")
-                    Text(g.summary).font(.caption).foregroundStyle(.secondary)
-                }
-                Button("All Settings, Then Play…") { m.play(settings: true) }
-                    .disabled(m.gameRunning)
-                    .help("Opens the game's whole Settings window before NHL 24 starts. The game starts when you close it. In the game, ⌘, opens the same window.")
-            }
-            .frame(maxWidth: .infinity)
-            if m.gameRunning {
+            .frame(maxWidth:.infinity,minHeight:174)
+            .background(LinearGradient(colors:[Color(red:0.05,green:0.16,blue:0.25),Color(red:0.01,green:0.05,blue:0.11)], startPoint:.leading,endPoint:.trailing))
+            .clipShape(RoundedRectangle(cornerRadius:18))
+            .overlay(RoundedRectangle(cornerRadius:18).stroke(m.christmas ? Color(red:1,green:0.84,blue:0.55).opacity(0.55) : .cyan.opacity(0.32),lineWidth:1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Open the Immersive 3rd Person controller guide")
+        .sheet(isPresented:$m.showingGuide) {
+            VStack(alignment:.leading,spacing:14) {
+                diagram.clipShape(RoundedRectangle(cornerRadius:12))
+                Text("Select Immersive 3rd Person in Settings → Camera and use Skill Stick in NHL 24.").font(.headline)
+                Text("Choose a second camera in Settings → Camera. Press the left menu button (View) to switch cameras.").foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 HStack {
                     Spacer()
-                    Button(role: .destructive) { m.stopGame() } label: {
-                        Label("Stop Game…", systemImage: "stop.circle")
-                    }
-                    .help("Closes NHL 24 if it doesn't respond. ⌘Q in the game is the normal way to quit.")
-                    Spacer()
+                    Button("Done") { m.showingGuide=false }.keyboardShortcut(.defaultAction)
                 }
-            } else if !m.lastSession.isEmpty {
-                Text(m.lastSession)
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .multilineTextAlignment(.center)
             }
-            if let g = m.gameFolder ?? Kit.savedGameFolder {
-                Text("Game: " + (g as NSString).abbreviatingWithTildeInPath)
-                    .font(.caption2).foregroundStyle(.tertiary)
-                    .lineLimit(1).truncationMode(.middle)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity)
-                    .help(g)
-            }
-            if !m.note.isEmpty {
-                Text(m.note).foregroundStyle(.secondary).frame(maxWidth: .infinity).multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text(m.gameRunning ? "Quit the game with ⌘Q. Controllers work over Bluetooth or USB." :
-                        "Controllers work over Bluetooth or USB. Quit the game with ⌘Q.")
-                    .foregroundStyle(.secondary).frame(maxWidth: .infinity).multilineTextAlignment(.center)
-            }
-            GroupBox {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Found a bug?", systemImage: "ladybug").font(.headline)
-                    Text("Press F12 (or ⌘P) in the game right when it happens: you hear a beep, and 24mac saves a screenshot and marks the moment in the log. After playing, click Make Report Zip below and send that zip on Discord with a few words about what happened. Nothing is sent automatically.")
-                        .font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            .padding(20)
+            .frame(width:min(900,(NSScreen.main?.visibleFrame.width ?? 1024)-80))
+            .preferredColorScheme(.dark)
+        }
+    }
+}
+
+struct ReadyView: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            UpdateBanner()
+            ImmersiveFeature()
+            HStack(spacing:12) {
+                Button { m.play() } label: {
+                    Label(m.gameRunning ? "Game running" : "Play",systemImage:"play.fill")
+                        .frame(maxWidth:.infinity,minHeight:44)
+                }.buttonStyle(.borderedProminent).tint(m.christmas ? Color(red:0.77,green:0.08,blue:0.17) : .cyan).foregroundStyle(m.christmas ? Color.white : .black)
+                    .keyboardShortcut(.defaultAction).disabled(m.gameRunning || m.editingSettings)
+                Button { m.openGameSettings() } label: {
+                    Label("Settings",systemImage:"gearshape.fill").frame(width:165,height:44)
+                }.keyboardShortcut(",",modifiers:.command)
+                    .disabled(m.gameRunning || m.editingSettings)
+                    .help(m.gameRunning ? "Press ⌘, in NHL 24 to change settings." : "Edit game settings without starting a match.")
+            }.controlSize(.large).font(.title3.bold())
             HStack {
                 Spacer()
                 Picker("Version:", selection: Binding(get: { Kit.version }, set: { if $0 != Kit.version { m.askRollback($0) } })) {
@@ -1626,40 +1708,51 @@ struct ReadyView: View {
                 }
                 .pickerStyle(.menu)
                 .fixedSize()
-                .disabled(m.gameRunning)
-                .help("24mac saves the version you have each time it updates, so you can go back to an older one if a new version doesn't work for you. The newest \(Versions.keep) are kept, about 1 GB each. Your saves are the same in all of them.")
+                .disabled(m.gameRunning || m.editingSettings)
+                .help("24mac saves the version you have each time it updates, so you can go back to an older one if a new version doesn't work for you.")
+                Button("Delete Older Versions…") { m.askDeleteOldVersions() }
+                    .disabled(m.gameRunning || m.editingSettings || m.savedVersions.isEmpty)
+                    .help(m.savedVersions.isEmpty ? "Nothing to delete yet. Older versions are saved each time 24mac updates." : "Deletes the older saved versions to free disk space, once you are happy with the version you have. They can't be restored afterwards.")
                 Spacer()
             }
             if m.savedVersions.isEmpty {
                 Text("Older versions show up here after your next update.")
                     .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
             }
-            if Updates.enabled && m.update == nil {
+            if m.gameRunning {
                 HStack {
+                    Text("Press ⌘, in the game for settings.").foregroundStyle(.secondary)
                     Spacer()
-                    Button {
-                        m.checkForUpdates(manual: true)
-                    } label: {
-                        Label("Check for Updates", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .controlSize(.regular)
-                    .disabled(m.gameRunning)
-                    Spacer()
+                    Button("Stop Game…",role:.destructive) { m.stopGame() }
+                }
+            } else if !m.note.isEmpty { Text(m.note).foregroundStyle(.secondary) }
+            else if !m.lastSession.isEmpty { Text(m.lastSession).foregroundStyle(.secondary).font(.callout) }
+            else if m.justFinished { Text("Setup complete. You’re ready to play.") }
+            HStack {
+                Button("Choose Game Folder…") { m.chooseFolder(forPlay:true) }
+                    .disabled(m.gameRunning || m.editingSettings || m.setupRunning)
+                if let g=m.gameFolder ?? Kit.savedGameFolder {
+                Label((g as NSString).abbreviatingWithTildeInPath,systemImage:"folder")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(g).textSelection(.enabled)
                 }
             }
-            Spacer()
             Divider()
             HStack {
-                Button("Changelog") { m.showChangelog = true }
-                    .help("What changed in each 24mac version")
-                Button("Frostbite Settings") { m.showFrostbite = true }
-                    .help("The settings inside the game's Frostbite engine, with the values from your own game")
-                Button("Open Logs Folder") { m.openLogs() }
-                Button("Make Report Zip") { m.makeReportZip() }
-                    .help("Packs your newest game log and F12 screenshots into a zip and shows it in Finder. Nothing is sent: you send the zip yourself, e.g. on Discord.")
+                Menu {
+                    Button("Frostbite Settings") { m.showFrostbite=true }
+                    Button("Open Logs Folder") { m.openLogs() }
+                    Button("Make Report Zip") { m.makeReportZip() }
+                    Divider()
+                    Button("Set Up Again…") { m.goToSetup() }.disabled(m.gameRunning || m.editingSettings)
+                } label: { Label("Tools",systemImage:"wrench.and.screwdriver") }.fixedSize()
+                Button("Changelog") { m.showChangelog=true }
                 Spacer()
-                Button("Set Up Again…") { m.goToSetup() }.disabled(m.gameRunning)
+                if Updates.enabled && m.update == nil {
+                    Button("Check for Updates") { m.checkForUpdates(manual:true) }.disabled(m.gameRunning || m.editingSettings)
+                }
             }
+            Label("Press F12 in a game to capture a bug, then choose Tools → Make Report Zip.",systemImage:"ladybug")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -1920,12 +2013,13 @@ struct GameMissingView: View {
                 .font(.title3.bold()).foregroundStyle(.orange)
             Text("NHL 24 was set up from this folder, which isn't there right now:")
             Text(path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-            Text("If it's on an external drive, plug it in and click Check Again. If you moved it, set up again with its new location.")
+            Text("If it's on an external drive, plug it in and click Check Again. If you moved it, choose its new location.")
                 .fixedSize(horizontal: false, vertical: true)
             Spacer()
             HStack {
                 Spacer()
                 Button("Set Up Again…") { m.gameFolder = nil; m.folderCheck = FolderCheck(); m.screen = .welcome }
+                Button("Choose Game Folder…") { m.chooseFolder(forPlay:true) }
                 Button("Check Again") { m.refresh() }.keyboardShortcut(.defaultAction)
             }
         }

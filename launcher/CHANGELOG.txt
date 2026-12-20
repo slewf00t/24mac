@@ -1,3 +1,30 @@
+24mac 26.12.20 r1 (2026-12-20)
+New
+- Immersive 3rd Person camera (Settings → Camera): the most
+  immersive way to play. You look around the ice yourself and keep
+  your eyes on the play. Needs Skill Stick in NHL 24. Hold X
+  (Square) to turn left and B (Circle) to turn right. The D-pad
+  left and right are now the defensive and offensive line change.
+  The Camera tab shows the button layout, and the launcher has a
+  guide.
+- 2nd Camera Toggle (Camera tab): pick any of the NHL cameras, then
+  press the View button (Share on PlayStation, or the touch pad) in
+  play to switch to it at once, and again to switch back. Handy when
+  you lose the puck.
+- Frostbite tab in Settings: switch engine effects such as film
+  grain, depth of field, bloom and ambient occlusion on or off while
+  you play. Experimental, and some of them cost fps.
+- Graphics: Ice reflections are On or Off, and the tooltips explain
+  Shader math and Image compression.
+- Launcher: a "Version" menu to go back to an older 24mac, and
+  "Delete Older Versions…" to free disk space. The window fits its
+  content. Christmas theme in December.
+Changed
+- The camera settings are simpler: Distance, Field of view, Look
+  speed and the 2nd Camera Toggle.
+Includes engine changes: 24mac rebuilds the game after the update
+(a minute to about 10).
+
 24mac 26.12.17 r1 (2026-12-17)
 New
 - Version menu: 24mac keeps the last 3 versions it had. Pick
