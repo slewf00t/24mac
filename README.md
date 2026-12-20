@@ -34,8 +34,6 @@ Turn it on in the game's settings (**Cmd+,**) under **Camera**, and select **Ski
 layout. 24mac's window also has a guide, and the **Version** menu lets you go back to an older 24mac any time, so trying
 new things never costs you your setup.
 
-<p align="center"><img src="docs/launcher-hohockey.jpg" width="640" alt="The 24mac launcher's holiday banner: Santa with a hockey stick says Ho-Ho-Hockey!"></p>
-
 ## Download
 
 Get **24mac-vX.zip** from [Releases](../../releases/latest), unzip it anywhere, and open **24mac.app**.
