@@ -11,6 +11,31 @@ It's a small Mac app that walks you through setup and then starts the game. Noth
 What works: menus, full games at 60 fps, franchise mode with saving, gamepads (DualShock, DualSense, Xbox,
 8BitDo) over Bluetooth or USB, keyboard controls, English/French.
 
+## NEW: Immersive 3rd Person
+
+**Stop watching the game. Start living it.**
+
+Immersive 3rd Person puts the camera right behind the player you control, and puts **you** in charge of where it
+looks. Turn your head up the ice to find the open man, check the play behind you, and keep your eyes on the puck
+the whole shift. There is no auto-camera deciding for you. It is full manual vision control, built for Skill Stick
+players who want the most immersive way to play NHL 24.
+
+<p align="center"><img src="docs/immersive-3rd-person-controls.jpg" width="760" alt="Immersive 3rd Person controller layout: X or Square looks left, B or Circle looks right, D-pad left and right are the defensive and offensive line changes, and the View button toggles a second camera"></p>
+
+- **Look left, look right.** Hold **X** (Square on PlayStation) to turn left and **B** (Circle) to turn right.
+  Let go and you are back behind your player. Adjust the **Distance**, **Field of view** and **Look speed** to taste.
+- **Line changes stay at your fingertips.** The D-pad moves them: **left** for the defensive line change,
+  **right** for the offensive line change.
+- **Lost the puck? 2nd Camera Toggle.** Pick any NHL camera (Classic, Action, Ice, Overhead, Broadcast and more),
+  then tap the **View** button (Share on PlayStation, or the touch pad) to jump to it instantly, and tap again to jump back.
+- **Menus stay normal.** The new button layout is only used during play.
+
+Turn it on in the game's settings (**Cmd+,**) under **Camera**, and select **Skill Stick** in NHL 24. The Camera tab shows this same
+layout. 24mac's window also has a guide, and the **Version** menu lets you go back to an older 24mac any time, so trying
+new things never costs you your setup.
+
+<p align="center"><img src="docs/launcher-hohockey.jpg" width="640" alt="The 24mac launcher's holiday banner: Santa with a hockey stick says Ho-Ho-Hockey!"></p>
+
 ## Download
 
 Get **24mac-vX.zip** from [Releases](../../releases/latest), unzip it anywhere, and open **24mac.app**.
