@@ -1,3 +1,24 @@
+24mac 26.12.25 r1 (2026-12-25)
+Fixed
+- A freeze that could happen after about 20 to 30 minutes of play:
+  24mac's PS4 memory handling slowly broke into small pieces.
+- A second possible cause of a graphics hang.
+New
+- Picture size "MacBook ratio" (Settings, Main): during a match you
+  see more ice and the picture fills more of a MacBook screen.
+  Nothing is cut off; the scoreboard and graphics look slightly
+  taller. Menus stay 16:9.
+- Camera control choices: hold right stick press with the right
+  stick, X and B (first person), or D-pad left and right.
+- First person: "Head downward tilt". The right stick no longer
+  tilts up and down.
+- Dynamic Low, Medium and High in the 2nd Camera Toggle list.
+- Experimental: gyro or touch pad camera control and a wide-lens
+  correction for first person. These have had little or no testing.
+Speed
+- Slightly less processor work for each drawing command (from
+  PS4Recomp). The gain in NHL 24 has not been measured on its own.
+
 24mac 26.12.20 r1 (2026-12-20)
 New
 - Immersive 3rd Person camera (Settings → Camera): the most

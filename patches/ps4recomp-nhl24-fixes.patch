@@ -1205,12 +1205,12 @@ index a1fe8a2..a76cf47 100644
  }
  
  // resumePoint is an exception landing pad at guest address guest, a block of the recompiled
-diff --git a/b/pkg/emitter/nhl24_patch.go b/pkg/emitter/nhl24_patch.go
+diff --git a/pkg/emitter/nhl24_patch.go b/pkg/emitter/nhl24_patch.go
 new file mode 100644
-index 0000000..efb1b8d
+index 0000000..b529f3e
 --- /dev/null
 +++ b/pkg/emitter/nhl24_patch.go
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,70 @@
 +package emitter
 +
 +import (
@@ -1227,6 +1227,12 @@ index 0000000..efb1b8d
 +
 +//go:embed nhl24asm/taller_view.s
 +var nhl24TallerView string
++
++//go:embed nhl24asm/taller_view_area.s
++var nhl24TallerViewArea string
++
++//go:embed nhl24asm/taller_view_height.s
++var nhl24TallerViewHeight string
 +
 +type nhl24AsmPatch struct {
 +	before, after string // the text the insertion goes between
@@ -1245,6 +1251,17 @@ index 0000000..efb1b8d
 +		before: "    add x16, x16, #212\n    movi v0.16b, #0\n    ldr s0, [x28, x16]\n",
 +		after:  "    movi v16.16b, #0\n    // 0x5b3bc13: Prefix(0xc5) Prefix(0xf8) VUCOMISS X0, [+0x3407e79]\n",
 +		insert: nhl24TallerView,
++	},
++	// The same camera setup also sizes the drawing area and its height by that scale: the taller view's part is taken out.
++	{
++		before: "    trn1 v0.4s, v30.4s, v30.4s\n    movi v16.16b, #0\n    ldr q30, [sp], #16\n",
++		after:  "    // 0x5b3beb2: Prefix(0xc5) Prefix(0xf8) VMULPS X0, X0, X3\n",
++		insert: nhl24TallerViewArea,
++	},
++	{
++		before: "    // 0x5b3c4bb: Prefix(0xc5) Prefix(0xfa) VDIVSS X0, X0, [RBP-0x2f20]\n    str q30, [sp, #-16]!\n    mov x16, x25\n    movz x7, #0xd0e0, lsl #0\n    movk x7, #0xffff, lsl #16\n    movk x7, #0xffff, lsl #32\n    movk x7, #0xffff, lsl #48\n    add x16, x16, x7\n    ldr s30, [x28, x16]\n",
++		after:  "    fdiv s30, s0, s30\n",
++		insert: nhl24TallerViewHeight,
 +	},
 +}
 +
@@ -2571,16 +2588,16 @@ index 7b0a2cf..f48bb70 100644
              const char *ext = name + 7;
              if (strncmp(ext, ".ESFM", 6) != 0 && strncmp(ext, ".SFM", 5) != 0) continue;
 diff --git a/pkg/runtime/core/ps4_settings_file.c b/pkg/runtime/core/ps4_settings_file.c
-index 4d5dfe6..8e2844b 100644
+index 4d5dfe6..a4b08d8 100644
 --- a/pkg/runtime/core/ps4_settings_file.c
 +++ b/pkg/runtime/core/ps4_settings_file.c
-@@ -7,19 +7,65 @@
+@@ -7,19 +7,69 @@
  
  #define SETTINGS_FILE_MAX (64 * 1024)
  
 -static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration"};
 -#define NOWNED 5
-+static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face", "metal", "sharpen", "nextgame", "mailbox", "fill", "camera", "cam_x", "cam_y", "cam_ud", "cam_speed", "cam_fov", "cam_dist", "cam_new", "cam_rel", "cam_two", "frostbite", "preset", "custom1", "custom2", "custom3", "name1", "name2", "name3"};
++static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face", "metal", "sharpen", "nextgame", "mailbox", "fill", "camera", "cam_x", "cam_y", "cam_ud", "cam_speed", "cam_fov", "cam_dist", "cam_new", "cam_rel", "cam_two", "cam_head", "cam_motion", "cam_control", "cam_lens", "frostbite", "preset", "custom1", "custom2", "custom3", "name1", "name2", "name3"};
 +#define NOWNED ((int)(sizeof(kOwned) / sizeof(kOwned[0])))
 +
 +static int custom_bits(int v) { return v >= 0 && v <= PS4_GFX_ALL && (v & PS4_GFX_RES) != PS4_GFX_RES ? v : -1; }
@@ -2619,7 +2636,7 @@ index 4d5dfe6..8e2844b 100644
 +    case 7: return s->sharpen >= 0 && s->sharpen <= 3 ? s->sharpen : 0;
 +    case 8: return s->nextgame != 0;
 +    case 9: return s->mailbox != 0;
-+    case 10: return s->fill >= 0 && s->fill <= 2 ? s->fill : 0;
++    case 10: return s->fill >= 0 && s->fill <= 3 ? s->fill : 0;
 +    case 11: return s->camera == 2 ? 4 : s->camera >= 0 && s->camera <= 6 ? s->camera : 0;
 +    case 12: return s->cam_x != 0;
 +    case 13: return s->cam_y != 0;
@@ -2630,9 +2647,13 @@ index 4d5dfe6..8e2844b 100644
 +    case 18: return s->cam_new >= 0 && s->cam_new <= 2 ? s->cam_new : 0;
 +    case 19: return s->cam_rel != 0;
 +    case 20: return s->cam_two >= 0 && s->cam_two <= 99 ? s->cam_two : 0;
-+    case 21: return s->frostbite & 0x1fff;
-+    case 22: return s->preset >= 0 && s->preset < PS4_PRESET_COUNT ? s->preset : 0;
-+    default: return custom_bits(s->custom[k - 23]);
++    case 21: return s->cam_head >= 10 && s->cam_head <= 45 ? s->cam_head : 0;
++    case 22: return s->cam_motion >= 0 && s->cam_motion <= 2 ? s->cam_motion : 0;
++    case 23: return s->cam_control >= 0 && s->cam_control <= 3 ? s->cam_control : 0;
++    case 24: return s->cam_lens >= 0 && s->cam_lens <= 3 ? s->cam_lens : 0;
++    case 25: return s->frostbite & 0x1fff;
++    case 26: return s->preset >= 0 && s->preset < PS4_PRESET_COUNT ? s->preset : 0;
++    default: return custom_bits(s->custom[k - 27]);
      }
  }
  
@@ -2644,7 +2665,7 @@ index 4d5dfe6..8e2844b 100644
  // The index in kOwned of the line's key (the text before '='), or -1.
  static int owned_key(const char *line, size_t len) {
      const char *eq = memchr(line, '=', len);
-@@ -35,16 +81,40 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s) {
+@@ -35,16 +85,44 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s) {
      FILE *f = fopen(path, "r");
      if (!f) return false;
      s->metal = 0;
@@ -2667,11 +2688,15 @@ index 4d5dfe6..8e2844b 100644
          else if (!strcmp(key, "vibration")) s->vibration = v != 0;
 +        else if (!strcmp(key, "swap_face")) s->swap_face = v != 0;
 +        else if (!strcmp(key, "nextgame")) s->nextgame = v != 0;
-+        else if (!strcmp(key, "fill")) s->fill = v >= 0 && v <= 2 ? v : 0;
++        else if (!strcmp(key, "fill")) s->fill = v >= 0 && v <= 3 ? v : 0;
 +        else if (!strcmp(key, "camera")) s->camera = v == 2 ? 4 : v >= 0 && v <= 6 ? v : 0; // 2, the right stick alone, is gone
 +        else if (!strcmp(key, "cam_x")) s->cam_x = v != 0;
 +        else if (!strcmp(key, "cam_ud")) s->cam_ud = v >= 0 && v <= 2 ? v : 0;
 +        else if (!strcmp(key, "cam_dist")) s->cam_dist = v >= 10 && v <= 100 ? v : 0;
++        else if (!strcmp(key, "cam_head")) s->cam_head = v >= 10 && v <= 45 ? v : 0;
++        else if (!strcmp(key, "cam_motion")) s->cam_motion = v >= 0 && v <= 2 ? v : 0;
++        else if (!strcmp(key, "cam_control")) s->cam_control = v >= 0 && v <= 3 ? v : 0;
++        else if (!strcmp(key, "cam_lens")) s->cam_lens = v >= 0 && v <= 3 ? v : 0;
 +        else if (!strcmp(key, "cam_two")) s->cam_two = v >= 0 && v <= 99 ? v : 0;
 +        else if (!strcmp(key, "cam_rel")) s->cam_rel = v != 0;
 +        else if (!strcmp(key, "frostbite")) s->frostbite = v >= 0 ? v & 0x1fff : 0;
@@ -2686,7 +2711,7 @@ index 4d5dfe6..8e2844b 100644
          else if (!strcmp(key, "metal")) s->metal = (v == 3 || v == 4) ? v : 0;
      }
      fclose(f);
-@@ -79,12 +149,12 @@ bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s) {
+@@ -79,12 +157,12 @@ bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s) {
              fwrite(line, 1, len, out);
              fputc('\n', out);
          } else if (!written[k]) {
@@ -2701,7 +2726,7 @@ index 4d5dfe6..8e2844b 100644
      }
      bool ok = fflush(out) == 0 && fsync(fileno(out)) == 0;
      ok = fclose(out) == 0 && ok;
-@@ -107,3 +177,15 @@ bool ps4_settings_file_load(const char *dir, const char *key, const char *base,
+@@ -107,3 +185,15 @@ bool ps4_settings_file_load(const char *dir, const char *key, const char *base,
      fclose(f);
      return false;
  }
@@ -2718,10 +2743,10 @@ index 4d5dfe6..8e2844b 100644
 +    return 0;
 +}
 diff --git a/pkg/runtime/core/ps4_settings_file.h b/pkg/runtime/core/ps4_settings_file.h
-index 6ecbd5c..06da38c 100644
+index 6ecbd5c..9eeab4a 100644
 --- a/pkg/runtime/core/ps4_settings_file.h
 +++ b/pkg/runtime/core/ps4_settings_file.h
-@@ -9,13 +9,50 @@
+@@ -9,13 +9,54 @@
  extern "C" {
  #endif
  
@@ -2764,6 +2789,10 @@ index 6ecbd5c..06da38c 100644
 +    int camera;  // local: the camera in play, 0 the game's, 1 Be A Pro, 2 Be A Pro with the right stick looking around, 3 first person, 4 only while the left trigger is held
 +    int cam_x, cam_y; // local: looking around, 1 = left and right, up and down inverted
 +    int cam_ud, cam_speed; // local: the stick's up and down 0 zoom, 1 look, 2 nothing; look speed 0 normal, 1 slow, 2 fast
++    int cam_head; // local: first person: how far the view looks down, in degrees (10 to 45), 0 the default (25)
++    int cam_motion; // local: extra camera control: 0 off, 1 gyro, 2 touch pad swipe
++    int cam_control; // local: first person and IMMERSIVE 3RD PERSON: 0 the usual controls, 1 hold right stick press + right stick, 2 X and B (first person)
++    int cam_lens; // local: first person lens bend: 0 off, 1 mild, 2 medium, 3 strong
 +    int cam_dist; // local: distance to the player in tenths of a meter (10 to 100), 0 the game's own
 +    int cam_two; // local: what the centre button does: 0 nothing, 99 the camera chosen in the game, 1-19 an NHL camera by its id
 +    int cam_rel; // local: 1 = the camera goes back to the game's view when the left trigger is let go
@@ -2774,7 +2803,7 @@ index 6ecbd5c..06da38c 100644
  } Ps4SettingsFile;
  
  // Reads path into s. lang, pro, upscale, hud and vibration keep their value in s when the file lacks them;
-@@ -28,6 +65,13 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s);
+@@ -28,6 +69,13 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s);
  // file in the same directory, then rename). Returns false on an I/O error or a file over 64 KiB.
  bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s);
  
@@ -2861,7 +2890,7 @@ index a1248c3..cb7fdc4 100644
 +  return (uint64_t)-1;
 +}
 diff --git a/pkg/runtime/core/recomp_runtime.h b/pkg/runtime/core/recomp_runtime.h
-index 84984c7..0209f34 100644
+index 84984c7..cd9362b 100644
 --- a/pkg/runtime/core/recomp_runtime.h
 +++ b/pkg/runtime/core/recomp_runtime.h
 @@ -79,6 +79,7 @@ uint64_t recomp_vm_alloc(GuestContext *ctx, size_t size);
@@ -2872,7 +2901,7 @@ index 84984c7..0209f34 100644
  int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size);
  bool recomp_vm_split_extent_at(GuestContext *proc, uint64_t at);
  int recomp_vm_pool_set_committed(GuestContext *ctx, uint64_t addr, size_t size, bool committed);
-@@ -140,8 +141,28 @@ void ps4_stall_watchdog_arm(void);          // starts it at sceVideoOutOpen: the
+@@ -140,8 +141,31 @@ void ps4_stall_watchdog_arm(void);          // starts it at sceVideoOutOpen: the
  int ps4_host_setting_pro_mode(void);
  // Presentation options: they change while the game runs, read them every frame.
  int ps4_host_setting_upscale(void);
@@ -2890,6 +2919,9 @@ index 84984c7..0209f34 100644
 +int ps4_host_setting_halfrate(void);
 +int ps4_host_setting_camera(void); // local: NHL 24's camera in play: 0 its own, 1 Be A Pro, 2 Be A Pro that the right stick turns, 3 first person, 4 only while the left trigger is held; at once
 +int ps4_host_setting_frostbite(void); // local: bits of Frostbite switches the user turned off (Settings, Frostbite tab)
++int ps4_host_setting_camera_motion(void); // local: extra camera control: 0 off, 1 gyro, 2 touch pad
++int ps4_host_setting_camera_control(void); // local: 0 the usual camera controls, 1 hold right stick press + right stick
++int ps4_host_setting_lens(void); // local: first person lens bend, 0 off .. 3
 +int ps4_host_setting_camera_stick(void); // local: bits 0 and 1 left/right and up/down inverted, 2 up/down looks instead of zooming, 3-4 speed, 5-7 field of view, 8 unused, 9-15 distance in
 +// tenths of a meter (0 the game's own), 16 up/down does nothing
 +int ps4_host_setting_mailbox(void); // local: 1 = present mode mailbox; applies at startup
@@ -2992,7 +3024,7 @@ index c31639a..ecf3fc8 100644
      return found;
  }
 diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.c b/pkg/runtime/kernel/memory/ps4_direct_mem.c
-index 6453128..9b9c6e5 100644
+index 6453128..5bbd00a 100644
 --- a/pkg/runtime/kernel/memory/ps4_direct_mem.c
 +++ b/pkg/runtime/kernel/memory/ps4_direct_mem.c
 @@ -6,6 +6,7 @@
@@ -3149,7 +3181,20 @@ index 6453128..9b9c6e5 100644
  int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t length, size_t alignment, int type, off_t *physAddrOut) {
      (void)type;
      printf("[ps4-mem] sceKernelAllocateDirectMemory: start=0x%llx end=0x%llx len=%zu (%.2f MB) align=%zu type=%d\n",
-@@ -334,16 +452,70 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
+@@ -325,7 +443,11 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
+ #else
+     if (alignment == 0) alignment = 4096;
+ #endif
+-    const size_t aligned_len = (length + alignment - 1) & ~(alignment - 1);
++    // local: 24mac memory fix: the length rounds to the 16 KiB page, not to the alignment. The alignment only says where
++    // a block may start. Rounding the length up to it (3.75 MiB with 2 MiB alignment became 4 MiB) left the extra part
++    // allocated for ever, because the game releases only the length it asked for: memory broke into pieces until
++    // requests failed and the game froze.
++    const size_t aligned_len = (length + 16383) & ~(size_t)16383;
+     if (searchEnd <= searchStart || (size_t)(searchEnd - searchStart) < aligned_len)
+         return 0x80020023; // ORBIS_KERNEL_ERROR_EAGAIN
+ 
+@@ -334,16 +456,70 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
      pthread_mutex_lock(&g_direct_mutex);
      DirectMemBlock *best = NULL;
      size_t alloc_start = 0;
@@ -3230,7 +3275,7 @@ index 6453128..9b9c6e5 100644
      }
  
      // Bookkeeping for the split: a leading free block and a trailing one, made before any change.
-@@ -351,6 +523,8 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
+@@ -351,6 +527,8 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
      DirectMemBlock *pad_block = best && front_pad ? (DirectMemBlock *)calloc(1, sizeof(DirectMemBlock)) : NULL;
      DirectMemBlock *tail = best && best->size - front_pad > aligned_len ? (DirectMemBlock *)calloc(1, sizeof(DirectMemBlock)) : NULL;
      if (!best || (front_pad && !pad_block) || (best->size - front_pad > aligned_len && !tail)) {
@@ -3239,7 +3284,7 @@ index 6453128..9b9c6e5 100644
          pthread_mutex_unlock(&g_direct_mutex);
          free(pad_block);
          free(tail);
-@@ -385,7 +559,11 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
+@@ -385,7 +563,11 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
  
      best->is_free = 0;
      best->memory_type = type;
@@ -3251,7 +3296,7 @@ index 6453128..9b9c6e5 100644
      pthread_mutex_unlock(&g_direct_mutex);
  
      return 0;
-@@ -398,7 +576,10 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
+@@ -398,7 +580,10 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
  #else
      if (alignment == 0) alignment = 4096;
  #endif
@@ -3263,7 +3308,7 @@ index 6453128..9b9c6e5 100644
  
      ps4_direct_mem_init();
  
-@@ -429,12 +610,24 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
+@@ -429,12 +614,24 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
      }
  
      // If no fixed address requested or fixed mapping failed, allocate dynamically with alignment (unless MAP_FIXED was required)
@@ -3289,7 +3334,7 @@ index 6453128..9b9c6e5 100644
          pthread_mutex_unlock(&g_direct_mutex);
          return 0x8002000c; // ORBIS_KERNEL_ERROR_ENOMEM
      }
-@@ -525,8 +718,10 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
+@@ -525,8 +722,10 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
          pthread_mutex_unlock(&g_direct_mutex);
          return 0x8002000c; // ENOMEM
      }
@@ -3300,7 +3345,7 @@ index 6453128..9b9c6e5 100644
              // Fresh pages give the memory back to the host (madvise(MADV_DONTNEED) does not on
              // macOS). No guest range maps them any more.
              if (g_phys_base && (uint64_t)b->phys_offset + b->size <= g_phys_size &&
-@@ -538,6 +733,9 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
+@@ -538,6 +737,9 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
              b->mapped_guest_vaddr = 0;
          }
      }
@@ -3310,7 +3355,7 @@ index 6453128..9b9c6e5 100644
      // Coalesce neighbouring free blocks.
      for (DirectMemBlock *b = g_direct_blocks; b && b->next;) {
          DirectMemBlock *next = b->next;
-@@ -568,14 +766,25 @@ int sceKernelMapNamedFlexibleMemory(GuestContext *ctx, void **addrInOut, size_t
+@@ -568,14 +770,25 @@ int sceKernelMapNamedFlexibleMemory(GuestContext *ctx, void **addrInOut, size_t
  
      // In Orbis OS, flexible memory allocations are aligned to 64KB (0x10000)
      size_t alignment = 65536;
@@ -3337,7 +3382,7 @@ index 6453128..9b9c6e5 100644
      if (vaddr == (uint64_t)-1 && !(flags & 0x10)) {
          vaddr = recomp_vm_alloc_named_aligned(ctx, aligned_len, alignment, prot, flags, tag);
      }
-@@ -603,14 +812,26 @@ int sceKernelReserveVirtualRange(GuestContext *ctx, void **addrInOut, size_t len
+@@ -603,14 +816,26 @@ int sceKernelReserveVirtualRange(GuestContext *ctx, void **addrInOut, size_t len
  
      if (!ctx || !addrInOut || length == 0) return 0x80020016; // ORBIS_KERNEL_ERROR_EINVAL
      if (alignment == 0) alignment = 65536;
@@ -3365,7 +3410,7 @@ index 6453128..9b9c6e5 100644
      if (vaddr == (uint64_t)-1 && !(flags & 0x10)) {
          vaddr = recomp_vm_alloc_named_aligned(ctx, aligned_len, alignment, PROT_NONE, flags, "reserved");
      }
-@@ -969,10 +1190,10 @@ void shim_sceKernelAvailableDirectMemorySize(GuestContext *ctx) {
+@@ -969,10 +1194,10 @@ void shim_sceKernelAvailableDirectMemorySize(GuestContext *ctx) {
                              cand_start = (cand_start + alignment - 1) & ~(alignment - 1);
                          }
                          uint64_t cand_end = b_end > searchEnd ? searchEnd : b_end;
@@ -3378,7 +3423,7 @@ index 6453128..9b9c6e5 100644
                          }
                      }
                  }
-@@ -1018,6 +1239,36 @@ void shim_sceKernelMapDirectMemory(GuestContext *ctx) {
+@@ -1018,6 +1243,36 @@ void shim_sceKernelMapDirectMemory(GuestContext *ctx) {
      SHIM_RETURN();
  }
  
@@ -3415,7 +3460,7 @@ index 6453128..9b9c6e5 100644
  void shim_sceKernelReleaseDirectMemory(GuestContext *ctx) {
      off_t physAddr = (off_t)ctx->rdi;
      size_t length = (size_t)ctx->rsi;
-@@ -1445,7 +1696,14 @@ static int batch_fixed_result(GuestContext *ctx, int result, uint64_t requested,
+@@ -1445,7 +1700,14 @@ static int batch_fixed_result(GuestContext *ctx, int result, uint64_t requested,
  }
  
  int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int numEntries, int *numEntriesOut) {
@@ -3431,7 +3476,7 @@ index 6453128..9b9c6e5 100644
      int result = 0;
      int processed = 0;
      for (int i = 0; i < numEntries; i++) {
-@@ -1458,7 +1716,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int
+@@ -1458,7 +1720,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int
          void *mapped = (void *)e->start;
          switch (e->operation) {
          case ORBIS_KERNEL_BATCH_MAP_DIRECT:
@@ -3440,7 +3485,7 @@ index 6453128..9b9c6e5 100644
                                                (off_t)e->offset, 0);
              result = batch_fixed_result(ctx, result, e->start, mapped, e->length);
              if (result == 0) e->start = (uint64_t)mapped;
-@@ -1470,7 +1728,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int
+@@ -1470,7 +1732,7 @@ int sceKernelBatchMap(GuestContext *ctx, OrbisKernelBatchMapEntry *entries, int
              result = sceKernelMprotect(ctx, (const void *)e->start, (size_t)e->length, prot);
              break;
          case ORBIS_KERNEL_BATCH_MAP_FLEXIBLE:
@@ -3449,7 +3494,7 @@ index 6453128..9b9c6e5 100644
              result = batch_fixed_result(ctx, result, e->start, mapped, e->length);
              if (result == 0) e->start = (uint64_t)mapped;
              break;
-@@ -1493,3 +1751,12 @@ void shim_sceKernelBatchMap(GuestContext *ctx) {
+@@ -1493,3 +1755,12 @@ void shim_sceKernelBatchMap(GuestContext *ctx) {
      ctx->rax = (uint64_t)(int64_t)rc;
      SHIM_RETURN();
  }
@@ -4316,7 +4361,7 @@ index 74ef47d..aa8fd64 100644
  }
  
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
-index a106d79..236f9b3 100644
+index a106d79..68149a6 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
 @@ -27,6 +27,8 @@
@@ -4328,7 +4373,7 @@ index a106d79..236f9b3 100644
  #include <dispatch/dispatch.h>
  #include <dirent.h>
  #include <time.h>
-@@ -96,8 +98,15 @@
+@@ -96,8 +98,19 @@
  volatile int g_ps4_gnm_dump_request;
  
  extern "C" void ps4_host_quit(int code) __attribute__((noreturn));
@@ -4337,6 +4382,10 @@ index a106d79..236f9b3 100644
 +extern "C" int ps4_host_setting_quietshaders(void);
 +extern "C" int ps4_host_setting_fastmath(void); // local speed switches (settings window)
 +extern "C" int ps4_host_setting_halfrate(void);
++extern "C" int ps4_host_setting_lens(void); // local: first person lens bend
++extern "C" float ps4_nhl24_lens_vfov;
++#include "ps4_nhl24_lens.h"
++static id<MTLTexture> g_lens_from, g_lens_to; // local: while set, a bind of g_lens_from binds g_lens_to
 +extern "C" int ps4_host_setting_metal(void); // ps4_settings.m: the renderer chosen in the settings
  extern "C" int32_t sceKernelIsNeoMode(void);
  
@@ -4344,7 +4393,7 @@ index a106d79..236f9b3 100644
  namespace ps4draw {
  using namespace ps4gnm;
  
-@@ -651,14 +660,18 @@ void ArmMetaClear(MetaState& m, uint64_t bytes, uint64_t seq) {
+@@ -651,14 +664,18 @@ void ArmMetaClear(MetaState& m, uint64_t bytes, uint64_t seq) {
  // (formatting text for every draw would cost more than encoding the draw).
  struct WorkRec {
      const char* what = "";
@@ -4364,7 +4413,7 @@ index a106d79..236f9b3 100644
  struct WorkLog {
      // The most recent records are kept: 64, or 512 with the debug options that print whole
      // command buffers (PS4_GNM_ENCODER_STATUS, PS4_GNM_HANG_REPORT_MS, PS4_GNM_COMMIT_EACH).
-@@ -680,11 +693,29 @@ void Print(const char* prefix, size_t last) const {
+@@ -680,11 +697,29 @@ void Print(const char* prefix, size_t last) const {
                  fprintf(stderr, "[gnm-draw]   %s[%llu]: %s dispatch CS=0x%llx groups=%ux%ux%u pgm 0x%llx, guest memory ticket %llu\n",
                          prefix, (unsigned long long)i, r.what, (unsigned long long)r.a, r.n, r.inst, r.extra,
                          (unsigned long long)r.pgm, (unsigned long long)r.ticket);
@@ -4396,7 +4445,7 @@ index a106d79..236f9b3 100644
                  fprintf(stderr, "[gnm-draw]   %s[%llu]: %s VS=0x%llx PS=0x%llx n=%u inst=%u\n", prefix,
                          (unsigned long long)i, r.what, (unsigned long long)r.a, (unsigned long long)r.b, r.n, r.inst);
              else
-@@ -913,6 +944,11 @@ void operator()(GnmBackend* b) const {
+@@ -913,6 +948,11 @@ void operator()(GnmBackend* b) const {
      std::unordered_map<uint64_t, id<MTLSamplerState>> samplers;
      std::unordered_map<uint64_t, GuestWin> guest_bufs; // key: window base | windows << 48
      std::unordered_map<uint64_t, MetaState> meta; // cmask / htile address -> state
@@ -4408,7 +4457,15 @@ index a106d79..236f9b3 100644
      std::unordered_map<uint64_t, ColorTarget> dcc; // DCC address -> the color target last drawn with it
      // fills with a DCC clear code of memory that is no known target's DCC (ClearUndrawnDcc)
      struct DccFill {
-@@ -1108,6 +1144,10 @@ void operator()(GnmBackend* b) const {
+@@ -934,6 +974,7 @@ void operator()(GnmBackend* b) const {
+         id<MTLTexture> src_views[kMaxMips];
+     };
+     std::unordered_map<uint64_t, MipChain> mip_chains; // key: hash of T# identity
++    std::unordered_set<uint64_t> mip_chain_addrs;      // the image addresses of mip_chains' entries
+     uint32_t cb_extent[8] = {};
+     uint32_t db_extent = 0;
+ 
+@@ -1108,6 +1149,10 @@ void operator()(GnmBackend* b) const {
  void JoinMainAfterAsync();
  // The compute ring the CP thread processes (SetCpComputeRing); -1: the graphics ring.
  thread_local int g_cp_ring = -1;
@@ -4419,7 +4476,7 @@ index a106d79..236f9b3 100644
  constexpr uint64_t kGfxConsumedPresents = 120;
  // A compute ring whose results the graphics ring waited for lately runs on Main (JoinQueues).
  bool RingGfxConsumed(int ring) { return ring >= 0 && ring < 64 && S.async.ring_main_until[ring] > S.present_idx; }
-@@ -2284,7 +2324,33 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
+@@ -2284,7 +2329,33 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
  // writing work and before the use is encoded. Must run while no encoder of the use is open.
  // write_site: the use writes the surface (render-target or storage bind, fast clear, resolve or
  // copy destination); a copy that cannot be encoded then drops the mark (FinishGuestNewer).
@@ -4453,7 +4510,7 @@ index a106d79..236f9b3 100644
      GmApplyInvalidations(); // marks from fast guest memory dispatches that ran (GmQueueStores)
      // a GPU write encoded while stores of unfinished fast dispatches may still come in: those were
      // encoded before it, run before it on the GPU, and must not mark the surface once they are known
-@@ -3184,6 +3250,131 @@ void DumpMsl(const Shader* s, const char* msl) {
+@@ -3184,6 +3255,131 @@ void DumpMsl(const Shader* s, const char* msl) {
      }
  }
  
@@ -4585,7 +4642,7 @@ index a106d79..236f9b3 100644
  // ---- On-disk MSL cache + warm-up -------------------------------------------------------
  // Every MSL source compiled is stored as <cache>/<fnv64>.metal. At startup background threads
  // compile the cached sources so shaders seen in earlier sessions are ready (and the system Metal
-@@ -3239,8 +3430,12 @@ bool StoreMslInDiskCache(uint64_t mh, const char* msl) {
+@@ -3239,8 +3435,12 @@ bool StoreMslInDiskCache(uint64_t mh, const char* msl) {
  #pragma clang diagnostic ignored "-Wdeprecated-declarations"
      opt.fastMathEnabled = NO;
  #pragma clang diagnostic pop
@@ -4599,7 +4656,7 @@ index a106d79..236f9b3 100644
      return opt;
  }
  
-@@ -3260,7 +3455,8 @@ void StartShaderWarmup() {
+@@ -3260,7 +3460,8 @@ void StartShaderWarmup() {
      if (getenv("PS4_GNM_NO_SHADER_CACHE")) return;
      const std::string title_dir = ps4gnm_shader_cache::TitleDir();
      if (title_dir.empty()) return;
@@ -4609,7 +4666,7 @@ index a106d79..236f9b3 100644
      [[NSFileManager defaultManager] createDirectoryAtPath:[NSString stringWithUTF8String:S.msl_cache_dir.c_str()]
                                withIntermediateDirectories:YES attributes:nil error:nil];
      S.pso_list_path = S.msl_cache_dir + "/pipelines.bin";
-@@ -3493,7 +3689,7 @@ void DrainAsyncPsos() {
+@@ -3493,7 +3694,7 @@ void DrainAsyncPsos() {
          return e ? (uint32_t)strtoul(e, nullptr, 0) : ps4gnm::kShaderLoopBudget;
      }();
      bool log = false;
@@ -4618,7 +4675,7 @@ index a106d79..236f9b3 100644
      return ps4gnm::AddLoopBudget(msl_str, budget, log, Fnv(msl_str.data(), msl_str.size()));
  }
  
-@@ -3616,7 +3812,9 @@ bool ReplaceStoredFns(const Shader* vs, const Shader* ps) {
+@@ -3616,7 +3817,9 @@ bool ReplaceStoredFns(const Shader* vs, const Shader* ps) {
      // Linking with other stages and RectList shaders need a vertex shader's SPIR-V; those of
      // pixel and compute shaders are not needed again.
      if (hw != GCN_HW_VS) gcn_shader_release_code(sh, 0);
@@ -4629,7 +4686,70 @@ index a106d79..236f9b3 100644
      const char* msl = msl_str.c_str();
      DumpMsl(s, msl);
      const uint64_t mh = Fnv(msl, msl_str.size());
-@@ -5927,6 +6125,20 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+@@ -4269,6 +4472,7 @@ void ArgTexture(id<MTLTexture> t, uint32_t index, std::vector<uint64_t>& argtab)
+     }
+     void Texture(id<MTLTexture> t, uint32_t slot) {
+         if (slot >= kMaxTextureSlots) return;
++        if (g_lens_from && t == g_lens_from) t = g_lens_to; // local: the bent picture in place of the 3D picture
+         if (textures_out) textures_out->push_back({slot, t});
+         if (raw) {
+             [raw setTexture:t atIndex:slot];
+@@ -4418,9 +4622,10 @@ MTLTextureType ShaderTextureType(const gcn_image_binding& b) {
+     return st;
+ }
+ 
+-// Image descriptor i of a stage (see StageImages below).
+-bool StageImage(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, ImageDesc* img,
+-                uint64_t* approx = nullptr);
++// Image descriptor i of a stage (see StageImages below): the installed table's entry, or *scratch
++// decoded when no table is installed. nullptr: the T# could not be fetched or decoded.
++const ImageDesc* StageImage(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, ImageDesc* scratch,
++                            uint64_t* approx = nullptr);
+ 
+ struct BindCtx {
+     const RegSnap* regs;
+@@ -5665,12 +5870,13 @@ void TestHoldTextureCacheLock(bool hold) {
+ };
+ 
+ // One table entry as BindStage bound it: a texture, an all-zero T# (past the table, or a loop
+-// entry the draw does not reach), or a T# for which no texture could be bound.
+-void NoteTableEntry(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, bool bound, TableEntryCounts& c) {
++// entry the draw does not reach), or a T# for which no texture could be bound. c: the shader's counts
++// for LogTableEntries, nullptr once they were logged (only the totals are counted then).
++void NoteTableEntry(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, bool bound, TableEntryCounts* c) {
+     const gcn_image_binding& ib = s->imgs[i];
+     const uint32_t t = std::min(ib.table, TableEntryCounts::kMax - 1);
+     if (bound) {
+-        c.bound[t]++;
++        if (c) c->bound[t]++;
+         g_table_stats.bound.fetch_add(1, std::memory_order_relaxed);
+         return;
+     }
+@@ -5682,7 +5888,7 @@ void NoteTableEntry(const Shader* s, const std::vector<uint32_t>& flat, uint32_t
+         if (at < flat.size() && flat[at] != 0) zero = false;
+     }
+     if (zero) {
+-        c.empty[t]++;
++        if (c) c->empty[t]++;
+         g_table_stats.empty.fetch_add(1, std::memory_order_relaxed);
+         return;
+     }
+@@ -5693,11 +5899,11 @@ void NoteTableEntry(const Shader* s, const std::vector<uint32_t>& flat, uint32_t
+     // base_address is T# bits 0-37 (dword 1 bits 6-7: mtype_l2, then min_lod)
+     const uint64_t addr = ((uint64_t)d0 | (uint64_t)(d1 & 0x3F) << 32) << 8;
+     if (g_address_check && !GuestAddressMapped(S.ctx, addr)) {
+-        if (!c.unmapped[t]) c.first_unmapped[t] = addr;
+-        c.unmapped[t]++;
++        if (c && !c->unmapped[t]) c->first_unmapped[t] = addr;
++        if (c) c->unmapped[t]++;
+         g_table_stats.unmapped.fetch_add(1, std::memory_order_relaxed);
+     } else {
+-        c.rejected[t]++;
++        if (c) c->rejected[t]++;
+         g_table_stats.rejected.fetch_add(1, std::memory_order_relaxed);
+     }
+ }
+@@ -5927,6 +6133,20 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                  break;
              }
              if (cap::g_pass) cap::NoteBuffer(b.stage, i, v, base, bound_bytes, bd.stride, bb.is_written);
@@ -4650,7 +4770,29 @@ index a106d79..236f9b3 100644
              if (ShouldTrace()) {
                  fprintf(stderr, "[gnm-trace]    buf[%u] 0x%llx size %u stride %u%s\n", i, (unsigned long long)base,
                          bd.size_bytes, bd.stride, bb.is_written ? " written" : "");
-@@ -6066,6 +6278,8 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+@@ -6027,7 +6247,9 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+         }
+     }
+ 
+-    TableEntryCounts table_counts;
++    // the counts (3 KB) only for a shader whose tables are logged at this binding
++    std::optional<TableEntryCounts> table_counts;
++    if (!s->tables.empty() && !b.textures_in && !s->tables_logged.load(std::memory_order_relaxed)) table_counts.emplace();
+     // textures_in (the pass of every guest memory dispatch, which binds what its probe bound, and a
+     // re-run): no image lookups; the table entries were counted where they were looked up (at the
+     // probe, so a guest memory dispatch counts them once per probe)
+@@ -6041,7 +6263,9 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+         const uint32_t nb = std::max(1u, ib.num_bindings);
+         id<MTLTexture> tex = nil;
+         ImageDesc img;
+-        const bool have = StageImage(s, flat, i, &img) && img.valid && img.address && img.address < S.ctx->mem_size;
++        const ImageDesc* staged = StageImage(s, flat, i, &img);
++        if (staged && staged != &img) img = *staged; // a copy: SelectMipLevel and MipChainFor change it
++        const bool have = staged && img.valid && img.address && img.address < S.ctx->mem_size;
+         if (cap::g_pass && have)
+             cap::NoteImage(b.stage, i, img, ib.is_storage, ib.is_depth,
+                            ib.table == UINT32_MAX ? -1 : (int32_t)ib.table,
+@@ -6066,6 +6290,8 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                      RLog("storage-tex", "storage image unsupported (fmt %u/%u %ux%u type %u)",
                           img.raw_dfmt, img.raw_nfmt, img.width, img.height, (uint32_t)img.type);
                  }
@@ -4659,7 +4801,55 @@ index a106d79..236f9b3 100644
              } else if (id<MTLTexture> dt = StencilPlaneDepth(img)) {
                  // the stencil plane of a depth target, read as an 8-bit integer image
                  tex = [dt newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
-@@ -6315,6 +6529,67 @@ void SyncDepthSibling(const DepthTarget& db, id<MTLTexture> t) {
+@@ -6105,7 +6331,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+                     ib.is_storage ? "storage" : "sampled", ib.is_depth ? " depth" : "", (unsigned long long)img.address,
+                     img.raw_dfmt, img.raw_nfmt, img.width, img.height, (uint32_t)img.type, (uint32_t)img.tile_mode,
+                     tex ? "ok" : "nil");
+-        if (ib.table != UINT32_MAX) NoteTableEntry(s, flat, i, tex != nil, table_counts);
++        if (ib.table != UINT32_MAX) NoteTableEntry(s, flat, i, tex != nil, table_counts ? &*table_counts : nullptr);
+         const MTLTextureType want = ShaderTextureType(ib);
+         for (uint32_t k = 0; k < nb; ++k) {
+             id<MTLTexture> v = nil;
+@@ -6128,7 +6354,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+     }
+     if (!argtab.empty()) b.Bytes(argtab.data(), argtab.size() * sizeof(uint64_t), (uint32_t)s->info.msl_argument_buffer);
+ 
+-    if (!s->tables.empty() && !b.textures_in) LogTableEntries(s, table_counts);
++    if (table_counts) LogTableEntries(s, *table_counts);
+     for (uint32_t i = 0; i < s->samps.size(); ++i) {
+         const gcn_sampler_binding& sb = s->samps[i];
+         uint32_t ss[4] = {};
+@@ -6189,21 +6415,20 @@ void DecodeStageImages(const Shader* s, const std::vector<uint32_t>& flat, Stage
+     }
+ }
+ 
+-bool StageImage(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, ImageDesc* img,
+-                uint64_t* approx) {
++const ImageDesc* StageImage(const Shader* s, const std::vector<uint32_t>& flat, uint32_t i, ImageDesc* scratch,
++                            uint64_t* approx) {
+     for (const StageImages* p : t_stage_images) {
+         if (p && p->s == s && p->flat == flat.data() && i < p->img.size()) {
+-            if (!p->ok[i]) return false;
+-            *img = p->img[i];
++            if (!p->ok[i]) return nullptr;
+             if (approx) *approx = p->approx[i];
+-            return true;
++            return &p->img[i];
+         }
+     }
+     uint32_t t[8] = {};
+-    if (!gcn_shader_fetch_image_sharp(s->sh, i, flat.data(), t)) return false;
+-    if (!DecodeImage(t, s->imgs[i].is_r128 ? 4 : 8, img)) return false;
+-    if (approx) *approx = img->valid ? ApproxImageBytes(*img) : 0;
+-    return true;
++    if (!gcn_shader_fetch_image_sharp(s->sh, i, flat.data(), t)) return nullptr;
++    if (!DecodeImage(t, s->imgs[i].is_r128 ? 4 : 8, scratch)) return nullptr;
++    if (approx) *approx = scratch->valid ? ApproxImageBytes(*scratch) : 0;
++    return scratch;
+ }
+ 
+ // Installs the tables of a draw / dispatch for the encoder while it is being encoded.
+@@ -6315,6 +6540,67 @@ void SyncDepthSibling(const DepthTarget& db, id<MTLTexture> t) {
      LogWork("depth sample-count copy");
  }
  
@@ -4727,7 +4917,7 @@ index a106d79..236f9b3 100644
  // A compute shader wrote a depth surface's memory through a 32-bit float storage image (e.g. the
  // PS4 Pro resolve of the 2x checkerboard depth into a 1x depth buffer): move the values into the
  // depth target used for rendering.
-@@ -6669,8 +6944,14 @@ bool FloatCopyExact(MTLPixelFormat f) {
+@@ -6669,8 +6955,14 @@ bool FloatCopyExact(MTLPixelFormat f) {
      const bool volume = img.mtl_texture_type == MTLTextureType3D;
      if ((!volume && !IsMipChainType(img.mtl_texture_type)) || (!packed && img.num_levels < 2 && img.mtl_texture_type != MTLTextureType2DArray))
          return nil;
@@ -4744,7 +4934,21 @@ index a106d79..236f9b3 100644
          return nil;
      const uint32_t total_slices =
          volume || img.mtl_texture_type == MTLTextureType2D ? 1u : std::max(1u, img.num_layers);
-@@ -6703,7 +6984,7 @@ bool FloatCopyExact(MTLPixelFormat f) {
+@@ -6693,8 +6985,11 @@ bool FloatCopyExact(MTLPixelFormat f) {
+         if (id<MTLTexture> t = SingleMipTarget(img, base, last_slice, encode)) return t;
+     const bool compact = want_slices < total_slices;
+     const MTLTextureType type = compact ? MTLTextureType2DArray : (MTLTextureType)img.mtl_texture_type;
+-    const uint64_t key = MipChainKey(img, first_slice, want_slices);
+-    auto it = S.mip_chains.find(key);
++    // Nearly all sampled images are no chain (Driveclub: ~9000 compressed images per frame): the key
++    // and the lookup are only needed where a chain was made before.
++    const bool known = S.mip_chain_addrs.count(img.address) != 0;
++    uint64_t key = known ? MipChainKey(img, first_slice, want_slices) : 0;
++    auto it = known ? S.mip_chains.find(key) : S.mip_chains.end();
+     if (!encode) {
+         if (it == S.mip_chains.end() || !it->second.tex || it->second.built_submit == ~0ull) return nil;
+         if (compact) {
+@@ -6703,7 +6998,7 @@ bool FloatCopyExact(MTLPixelFormat f) {
          }
          State::MipChain& mc = it->second;
          if (!mc.sample_view || !(mc.sample_swizzle == img.view_swizzle)) {
@@ -4753,7 +4957,18 @@ index a106d79..236f9b3 100644
                                                         textureType:mc.tex.textureType
                                                              levels:NSMakeRange(0, mc.tex.mipmapLevelCount)
                                                              slices:NSMakeRange(0, TextureTotalSlices(mc.tex))
-@@ -6813,8 +7094,10 @@ bool FloatCopyExact(MTLPixelFormat f) {
+@@ -6722,6 +7017,10 @@ bool FloatCopyExact(MTLPixelFormat f) {
+         if (it != S.mip_chains.end()) it->second.built_submit = ~0ull;
+         return nil;
+     }
++    if (!known) {
++        key = MipChainKey(img, first_slice, want_slices);
++        S.mip_chain_addrs.insert(img.address);
++    }
+     State::MipChain& mc = S.mip_chains[key];
+     // the targets of the other levels are read by the blits below (level 0: ResolveTextureHazards)
+     for (uint32_t m = 1; m < levels; ++m)
+@@ -6813,8 +7112,10 @@ bool FloatCopyExact(MTLPixelFormat f) {
          return mc.tex;
      }
      id<MTLBuffer> staging = nil;
@@ -4765,7 +4980,7 @@ index a106d79..236f9b3 100644
          if (!staging) {
              mc.built_submit = ~0ull;
              return nil;
-@@ -6828,7 +7111,14 @@ bool FloatCopyExact(MTLPixelFormat f) {
+@@ -6828,7 +7129,14 @@ bool FloatCopyExact(MTLPixelFormat f) {
          const uint32_t w = std::max(1u, img.width >> m), h = std::max(1u, img.height >> m);
          id<MTLTexture> src = srcs[m];
          if (packed) {
@@ -4781,7 +4996,105 @@ index a106d79..236f9b3 100644
              continue;
          }
          if (!src || src.sampleCount > 1 || src.width < w || src.height < h) continue;
-@@ -7834,6 +8124,16 @@ uint64_t CmaskSliceBytesOf(const ColorTarget& c) {
+@@ -6921,17 +7229,24 @@ bool FloatCopyExact(MTLPixelFormat f) {
+ // samples as color textures, and depth copies of depth textures that live in guest memory.
+ void PrepareDepthCompanions(const Shader* s, const std::vector<uint32_t>& flat) {
+     if (s->imgs.empty()) return;
++    ImageDesc scratch; // decoded into only without the stage's table
+     for (uint32_t i = 0; i < s->imgs.size(); ++i) {
+         if (s->imgs[i].is_storage) continue;
+-        ImageDesc img;
+-        if (!StageImage(s, flat, i, &img) || !img.valid) continue;
++        const ImageDesc* staged = StageImage(s, flat, i, &scratch);
++        if (!staged || !staged->valid) continue;
++        const ImageDesc& img = *staged;
+         if (s->imgs[i].is_depth) {
+             if (!S.tex->FindDepthTarget(img.address)) DepthFromMemory(img, true);
+             continue;
+         }
+-        if (id<MTLTexture> dt = DepthTargetAsColor(img)) DepthCompanion(dt, true);
+-        else if (img.num_samples > 1) SampleOrderCopy(S.tex->FindColorTarget(img.address), true);
+-        else MipChainFor(img, true);
++        if (id<MTLTexture> dt = DepthTargetAsColor(img)) {
++            DepthCompanion(dt, true);
++        } else if (img.num_samples > 1) {
++            SampleOrderCopy(S.tex->FindColorTarget(img.address), true);
++        } else {
++            ImageDesc mc = img; // MipChainFor changes it
++            MipChainFor(mc, true);
++        }
+     }
+ }
+ 
+@@ -7276,19 +7591,22 @@ void ResolveTextureHazards(const Shader* s, const std::vector<uint32_t>& flat) {
+     // sites (RefreshGuestNewer). Also lazily upgrade compressed GPU color render targets if they
+     // are bound as storage images or cross-family pixel format views.
+     const bool check_guest_newer = S.tex->GuestNewerCount() || S.store_tickets;
++    ImageDesc scratch; // decoded into only without the stage's table
+     for (uint32_t i = 0; i < s->imgs.size(); ++i) {
+         if (s->imgs[i].is_depth) continue;
+         // a volume rendered into layers is copied into a 3D texture before it is sampled
+         const bool volume = !s->imgs[i].is_storage && s->imgs[i].view_type == (uint32_t)ps4gnm::ImageType::Color3D;
+         if (!check_guest_newer && !s->imgs[i].is_storage && !volume && S.dcc_fills.empty()) continue;
+-        ImageDesc img;
+-        if (!StageImage(s, flat, i, &img) || !img.valid) continue;
++        const ImageDesc* staged = StageImage(s, flat, i, &scratch);
++        if (!staged || !staged->valid) continue;
++        const ImageDesc& img = *staged;
+         ClearUndrawnDcc(img);
+         if (check_guest_newer) RefreshGuestNewer(img.address, nil, s->imgs[i].is_storage);
+         if (s->imgs[i].is_storage) {
+             if (img.mtl_texture_type == MTLTextureType3D) {
+-                SelectMipLevel(&img);
+-                S.tex->PrepareVolumeStorage(img);
++                ImageDesc level = img;
++                SelectMipLevel(&level);
++                S.tex->PrepareVolumeStorage(level);
+             }
+             S.tex->EnsureColorTargetUsage(img, true);
+         }
+@@ -7299,9 +7617,10 @@ void ResolveTextureHazards(const Shader* s, const std::vector<uint32_t>& flat) {
+     for (uint32_t i = 0; i < s->imgs.size(); ++i) {
+         if (s->imgs[i].is_depth) continue;
+         if (s->imgs[i].is_storage) {
+-            ImageDesc img;
+             uint64_t approx = 0;
+-            if (!StageImage(s, flat, i, &img, &approx) || !img.valid) continue;
++            const ImageDesc* staged = StageImage(s, flat, i, &scratch, &approx);
++            if (!staged || !staged->valid) continue;
++            const ImageDesc& img = *staged;
+             if (OverlapsPendingWrite(img.address, approx) && !S.tex->OverlapsGpuTexture(img.address, 1)) {
+                 const bool can_gpu = S.detile_pso != nil && BackendHas(kGnmCapCompute | kGnmCapCopies);
+                 if (id<MTLTexture> st = S.tex->GetStorageTexture(img, can_gpu))
+@@ -7309,9 +7628,10 @@ void ResolveTextureHazards(const Shader* s, const std::vector<uint32_t>& flat) {
+             }
+             continue;
+         }
+-        ImageDesc img;
+         uint64_t approx = 0;
+-        if (!StageImage(s, flat, i, &img, &approx) || !img.valid) continue;
++        const ImageDesc* staged = StageImage(s, flat, i, &scratch, &approx);
++        if (!staged || !staged->valid) continue;
++        const ImageDesc& img = *staged;
+         GpuWrite hit{};
+         if (OverlapsPendingWrite(img.address, approx, &hit)) {
+             if (S.tex->OverlapsGpuTexture(img.address, 1)) continue; // GPU-owned: no CPU upload
+@@ -7378,10 +7698,12 @@ static bool ImageHitsAttachment(const PassKey& pass, uint64_t address, uint64_t
+ bool StageHasAttachmentHazard(const PassKey& pass, const Shader* s, const std::vector<uint32_t>& flat) {
+     if (!s || s->imgs.empty()) return false;
+     static const bool no_companion_merge = getenv("PS4_GNM_NO_DEPTH_COMPANION_MERGE") != nullptr;
++    ImageDesc scratch; // decoded into only without the stage's table
+     for (uint32_t i = 0; i < s->imgs.size(); ++i) {
+-        ImageDesc img;
+         uint64_t approx = 0;
+-        if (!StageImage(s, flat, i, &img, &approx) || !img.valid || !img.address) continue;
++        const ImageDesc* staged = StageImage(s, flat, i, &scratch, &approx);
++        if (!staged || !staged->valid || !staged->address) continue;
++        const ImageDesc& img = *staged;
+         if (!ImageHitsAttachment(pass, img.address, std::max<uint64_t>(approx, 1))) continue;
+         // BindStage samples a separate R32F companion for non-shadow depth reads. Its
+         // guest address still names the depth attachment, but the Metal texture does not.
+@@ -7834,6 +8156,16 @@ uint64_t CmaskSliceBytesOf(const ColorTarget& c) {
      return tile_max ? (uint64_t)(tile_max + 1u) * 128ull : 0;
  }
  
@@ -4798,7 +5111,25 @@ index a106d79..236f9b3 100644
  // seq (optional): the command buffer the clear belongs to. slice / slice_bytes: the draw's
  // slice of an array whose metadata holds slice_bytes per slice (0: not known, one slice).
  // The clear covers cleared_bytes / slice_bytes slices from the base. That count does not depend on
-@@ -8014,8 +8314,9 @@ void RememberPipeline(uint64_t stable) {
+@@ -7968,8 +8300,15 @@ void RememberPipeline(uint64_t stable) {
+     // only the encoder looks pipelines up (S.gfx_pipes is not locked either)
+     g_gfx_pipe_building = false;
+     static std::string& key = *new std::string; // reused: no allocation per draw
+-    key.clear();
+-    auto put = [&](const void* p, size_t n) { key.append((const char*)p, n); };
++    // sized up front and filled with fixed-size copies (one append call per field cost more)
++    size_t key_size = 8 + 8 + 4 * 4 + attrs.size() * (sizeof(VertexAttr) + 4);
++    for (int i = 0; i < 8; ++i) key_size += color_fmt[i] ? 4 + 4 + 7 * 4 : 4;
++    key.resize(key_size);
++    char* key_at = &key[0];
++    auto put = [&](const void* p, size_t n) {
++        memcpy(key_at, p, n);
++        key_at += n;
++    };
+     put(&vs->uid, 8);
+     uint64_t psu = ps ? ps->uid : 0;
+     put(&psu, 8);
+@@ -8014,8 +8353,9 @@ void RememberPipeline(uint64_t stable) {
      d.vertexFunction = PipelineFn(vs);
      d.fragmentFunction = ps ? PipelineFn(ps) : nil;
      // the shaders' MSL hashes, for profilers and GPU captures (as the compute pipelines' label)
@@ -4810,7 +5141,7 @@ index a106d79..236f9b3 100644
      for (int i = 0; i < 8; ++i) {
          if (!color_fmt[i]) continue;
          MTLRenderPipelineColorAttachmentDescriptor* ca = d.colorAttachments[i];
-@@ -9038,6 +9339,157 @@ bool ArgsPatchAvailable() {
+@@ -9038,6 +9378,157 @@ bool ArgsPatchAvailable() {
  // Without the kernel the copy is made on the CPU from the final record (counted as on the CPU). A
  // record that pending GPU work writes, or one that cannot be copied (no arena memory), is used as
  // it is and counted ("record offsets unchecked"): such a draw is never skipped for this.
@@ -4968,7 +5299,7 @@ index a106d79..236f9b3 100644
  void IndirectRecordOffsets(const DrawArgs& a, uint32_t vertex_offset, uint32_t instance_offset, __strong id<MTLBuffer>* buf,
                             uint64_t* off) {
      const uint32_t n = a.indexed ? 5 : 4;
-@@ -9841,6 +10293,51 @@ void DumpAfterWork(id<MTLTexture> rt, const char* what) {
+@@ -9841,6 +10332,51 @@ void DumpAfterWork(id<MTLTexture> rt, const char* what) {
      if (!WriteTexturePng(rt, path)) fprintf(stderr, "[gnm-draw] dump draw: cannot write %s\n", path);
  }
  
@@ -5020,7 +5351,7 @@ index a106d79..236f9b3 100644
  // PS4_GNM_DUMP_RT=<present index>: write every GPU color target as PNG (debugging)
  // traced indirect draws: argument address and a label, printed with their final arguments
  // when the targets are dumped (after the GPU finished the frame)
-@@ -10018,6 +10515,148 @@ bool ShouldTrace() {
+@@ -10018,6 +10554,148 @@ bool ShouldTrace() {
      return S.trace_count && idx >= S.trace_start && idx < S.trace_start + S.trace_count;
  }
  
@@ -5169,7 +5500,7 @@ index a106d79..236f9b3 100644
  } // namespace
  
  // =====================================================================================
-@@ -10198,8 +10837,19 @@ bool Init(GuestContext* ctx) {
+@@ -10198,8 +10876,19 @@ bool Init(GuestContext* ctx) {
          StartGpuMemSampler(proc->mem_size);
          {
              const bool only_clears = getenv("PS4_GNM_MTL4_ONLY_CLEARS") && !strcmp(getenv("PS4_GNM_MTL4_ONLY_CLEARS"), "1");
@@ -5191,7 +5522,7 @@ index a106d79..236f9b3 100644
              if (!ch.ok) {
                  fprintf(stderr, "[gnm-draw] FATAL: %s\n", ch.why.c_str());
                  ps4_host_quit(2);
-@@ -12319,6 +12969,7 @@ void EncodeTessDraw(DrawRec& r) {
+@@ -12319,6 +13008,7 @@ void EncodeTessDraw(DrawRec& r) {
          if (!c.enabled || !(mrt_mask & (1u << i))) continue;
          if (!c.mtl_format) continue;
          if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
@@ -5199,7 +5530,7 @@ index a106d79..236f9b3 100644
          RegisterDcc(c);
          const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                     BackendHas(kGnmCapCompute | kGnmCapCopies) &&
-@@ -12385,6 +13036,7 @@ void EncodeTessDraw(DrawRec& r) {
+@@ -12385,6 +13075,7 @@ void EncodeTessDraw(DrawRec& r) {
          }
          if (t && (!samples || t.sampleCount == samples)) {
              SyncDepthSibling(db, t);
@@ -5207,7 +5538,7 @@ index a106d79..236f9b3 100644
              samples = (uint32_t)t.sampleCount;
              key.depth = t;
              key.depth_slice = t.textureType == MTLTextureType2DArray
-@@ -12785,6 +13437,7 @@ void EncodeGsDraw(DrawRec& r) {
+@@ -12785,6 +13476,7 @@ void EncodeGsDraw(DrawRec& r) {
          if (!c.enabled || !(mrt_mask & (1u << i))) continue;
          if (!c.mtl_format) continue;
          if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
@@ -5215,7 +5546,7 @@ index a106d79..236f9b3 100644
          RegisterDcc(c);
          const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                     BackendHas(kGnmCapCompute | kGnmCapCopies) &&
-@@ -12851,6 +13504,7 @@ void EncodeGsDraw(DrawRec& r) {
+@@ -12851,6 +13543,7 @@ void EncodeGsDraw(DrawRec& r) {
          }
          if (t && (!samples || t.sampleCount == samples)) {
              SyncDepthSibling(db, t);
@@ -5223,7 +5554,7 @@ index a106d79..236f9b3 100644
              samples = (uint32_t)t.sampleCount;
              key.depth = t;
              key.depth_slice = t.textureType == MTLTextureType2DArray
-@@ -13665,6 +14319,7 @@ void DrawEncode(DrawRec& r) {
+@@ -13665,6 +14358,7 @@ void DrawEncode(DrawRec& r) {
      if (S.hung) return;
      cap::EncodeScope cap_scope;
      DrainAsyncPsos();
@@ -5231,7 +5562,7 @@ index a106d79..236f9b3 100644
      if (r.stage_mode != 0) {
          if (r.stage_mode == 1) {
              EncodeTessDraw(r);
-@@ -13717,6 +14372,7 @@ void DrawEncode(DrawRec& r) {
+@@ -13717,6 +14411,7 @@ void DrawEncode(DrawRec& r) {
                  continue;
              }
              if (c.fast_clear || c.compression) RegisterMeta(c.cmask_address);
@@ -5239,7 +5570,7 @@ index a106d79..236f9b3 100644
              RegisterDcc(c);
              const bool pending_write = c.num_samples == 1 && S.detile_pso != nil &&
                                         BackendHas(kGnmCapCompute | kGnmCapCopies) &&
-@@ -13808,6 +14464,7 @@ void DrawEncode(DrawRec& r) {
+@@ -13808,6 +14503,7 @@ void DrawEncode(DrawRec& r) {
                          regs[0xA200] & 1, regs[0xA200], regs[0xA10B], regs[0xA10C], regs[0xA10D], db.stencil_clear_enable);
              if (t && (samples <= 1 || t.sampleCount == samples)) {
                  SyncDepthSibling(db, t);
@@ -5247,7 +5578,7 @@ index a106d79..236f9b3 100644
                  samples = std::max(samples, (uint32_t)t.sampleCount);
                  key.depth = t;
                  key.depth_slice = t.textureType == MTLTextureType2DArray
-@@ -14271,6 +14928,8 @@ void DrawEncode(DrawRec& r) {
+@@ -14271,6 +14967,8 @@ void DrawEncode(DrawRec& r) {
          if (S.be->OpenEncoder() == GnmEncoder::Render) {
              key.has_hazard = HasPassAttachmentHazard(S.pass, vs, vs_flat, ps, ps_flat);
          }
@@ -5256,7 +5587,7 @@ index a106d79..236f9b3 100644
          if (!BeginPass(key, clr, hold, true, allow_depth_omit)) {
              NoteSkip(SkipReason::PassBegin);
              return;
-@@ -14473,17 +15132,40 @@ void DrawEncode(DrawRec& r) {
+@@ -14473,17 +15171,40 @@ void DrawEncode(DrawRec& r) {
              wr.b = ps_addr;
              wr.n = args.count;
              wr.inst = inst;
@@ -5299,7 +5630,7 @@ index a106d79..236f9b3 100644
          static const bool dump_draws = getenv("PS4_GNM_DUMP_DRAWS") != nullptr;
          static const uint64_t dump_rt = getenv("PS4_GNM_DUMP_DRAWS_RT") ? strtoull(getenv("PS4_GNM_DUMP_DRAWS_RT"), nullptr, 0) : 0;
          if (dump_draws && key.color[0] && (!dump_rt || dump_rt == rs.color[0].address)) {
-@@ -14491,6 +15173,15 @@ void DrawEncode(DrawRec& r) {
+@@ -14491,6 +15212,15 @@ void DrawEncode(DrawRec& r) {
              snprintf(what, sizeof(what), "ps%llx_rt%llx", (unsigned long long)ps_addr, (unsigned long long)rs.color[0].address);
              DumpAfterWork(key.color[0], what);
          }
@@ -5315,7 +5646,7 @@ index a106d79..236f9b3 100644
          if (trace) {
              fprintf(stderr, "[gnm-trace] %s\n", desc);
              if (indirect) {
-@@ -14631,6 +15322,115 @@ void GmCommandBufferFailed(const std::vector<std::shared_ptr<GmTicket>>& tickets
+@@ -14631,6 +15361,169 @@ void GmCommandBufferFailed(const std::vector<std::shared_ptr<GmTicket>>& tickets
      GmNotify();
  }
  
@@ -5428,10 +5759,64 @@ index a106d79..236f9b3 100644
 +}
 +} // namespace
 +
++// local: NHL 24's last compute step puts the 3D picture and the scoreboard/menu layer together. With the lens bend on, the 3D
++// picture alone is bent first, into a texture of ours that is then bound in its place. Returns nil when it cannot.
++id<MTLTexture> Nhl24LensBend(id<MTLTexture> src, int level, float vfov) {
++    static id<MTLComputePipelineState> pso = nil;
++    static bool failed = false, told = false;
++    static id<MTLTexture> out[4]; // one per size the game draws at
++    static int next = 0;
++    if (failed) return nil;
++    const MTLPixelFormat f = src.pixelFormat;
++    if (f != MTLPixelFormatRGBA16Float && f != MTLPixelFormatRG11B10Float && f != MTLPixelFormatRGBA8Unorm &&
++        f != MTLPixelFormatBGRA8Unorm && f != MTLPixelFormatRGB10A2Unorm && f != MTLPixelFormatBGR10A2Unorm) {
++        if (!told) told = true, fprintf(stderr, "[lens] the 3D picture has pixel format %lu, which is not supported: no bend\n", (unsigned long)f);
++        return nil;
++    }
++    if (!pso) {
++        NSError* e = nil;
++        id<MTLLibrary> lib = [S.dev newLibraryWithSource:[NSString stringWithUTF8String:kNhl24LensMsl] options:nil error:&e];
++        if (lib) pso = [S.dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"nhl24_lens"] error:&e];
++        if (!pso) {
++            failed = true;
++            fprintf(stderr, "[lens] could not build the bend: %s\n", e.localizedDescription.UTF8String);
++            return nil;
++        }
++    }
++    id<MTLTexture> dst = nil;
++    for (id<MTLTexture> t : out)
++        if (t && t.width == src.width && t.height == src.height && t.pixelFormat == f) dst = t;
++    if (!dst) {
++        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:src.width height:src.height mipmapped:NO];
++        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++        td.storageMode = MTLStorageModePrivate;
++        dst = [S.dev newTextureWithDescriptor:td];
++        if (!dst) return nil;
++        if (out[next]) OwnTextureDropped(out[next]);
++        out[next] = dst;
++        next = (next + 1) % 4;
++        OwnTextureMade(dst);
++        fprintf(stderr, "[lens] bending the %lux%lu 3D picture, level %d\n", (unsigned long)src.width, (unsigned long)src.height, level);
++    }
++    float p[4];
++    ps4_nhl24_lens_params(level, vfov, p);
++    ComputeEncoder();
++    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeTextures);
++    S.be->SetComputePipeline(pso);
++    S.be->BindTexture(GnmStage::Compute, 0, src);
++    S.be->BindTexture(GnmStage::Compute, 1, dst);
++    S.be->BindBytes(GnmStage::Compute, 0, p, sizeof(p));
++    S.be->DispatchThreads(MTLSizeMake(dst.width, dst.height, 1), MTLSizeMake(8, 8, 1));
++    S.be->Barrier(kGnmStageDispatch, kGnmStageDispatch, kGnmScopeTextures);
++    S.be->EndEncoder(); // the game's step starts a new one, with nothing remembered as bound
++    S.pending = true;
++    return dst;
++}
++
  // Binds and encodes one dispatch of r's shader: on `forced` (a re-run on the second queue) or on
  // the open compute encoder (nil). args: indirect arguments to dispatch with instead of r's size
  // (a guest memory pass: the gate's). tex_out: records the textures bound; tex_in: binds these
-@@ -14644,7 +15444,21 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+@@ -14644,7 +15537,21 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
      if (!forced && labels && S.be->OpenEncoder() == GnmEncoder::Compute) S.be->EndEncoder();
      if (!forced) ComputeEncoder();
      const GnmComputeSink enc{S.be.get(), forced}; // forced: a queue2 encoder; nil: the backend's
@@ -5449,12 +5834,79 @@ index a106d79..236f9b3 100644
 +        if (S.be->OpenEncoder() != GnmEncoder::Compute) ComputeEncoder();
 +    }
      uint64_t serial = forced ? 0 : S.be->EncoderSerial();
-+    const uint64_t checked_serial = serial; // the encoder the check ran on
++    uint64_t checked_serial = serial; // the encoder the check ran on
      if (!forced && labels)
          S.be->SetEncoderLabel([NSString stringWithFormat:@"CS 0x%llx %ux%ux%u x %lux%lux%lu%s", (unsigned long long)r.addr, r.dim_x,
                                                 r.dim_y, r.dim_z, (unsigned long)tg.width, (unsigned long)tg.height,
-@@ -14682,6 +15496,9 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+@@ -14654,6 +15561,10 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+         S.be->SetComputePipeline(pso);
+     gcn_push_data push = MakePushData(regs);
+     BindCtx bc{&regs, r.indirect_addr ? 1024u : r.dim_x * r.dim_y * r.dim_z};
++    // local: lens bend: note what the last step binds, to find the 3D picture among it
++    const int lens = !forced && !args && !tex_in && r.addr == 0x720344400ull && ps4_nhl24_lens_vfov > 0 ? ps4_host_setting_lens() : 0;
++    GmTextures lens_seen;
++    if (lens && !tex_out) tex_out = &lens_seen;
+     Binder b{.stage = Stage::Compute, .raw = forced, .serial = serial, .textures_out = tex_out, .textures_in = tex_in};
+     std::string why;
+     if (!forced) S.storage_bound.clear(), S.linear_stores.clear();
+@@ -14680,8 +15591,65 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+             return false;
+         }
      }
++    if (lens) {
++        // the 3D picture: the large texture in the lowest slot (the scoreboard layer and the output come after it)
++        id<MTLTexture> scene = nil;
++        uint32_t low = ~0u;
++        for (auto& [slot, t] : *tex_out)
++            if (t && slot < low && t.width >= 1000 && t.height >= 500 && t.textureType == MTLTextureType2D && t.sampleCount == 1)
++                scene = t, low = slot;
++        id<MTLTexture> bent = scene ? Nhl24LensBend(scene, lens, ps4_nhl24_lens_vfov) : nil;
++        if (bent) {
++            ComputeEncoder();
++            serial = S.be->EncoderSerial();
++            S.be->SetComputePipeline(pso);
++            g_lens_from = scene, g_lens_to = bent;
++            S.storage_bound.clear(), S.linear_stores.clear(), S.buffer_stores.clear();
++            Binder b3{.stage = Stage::Compute, .serial = serial};
++            if (cap::g_pass) cap::ForgetBindings(Stage::Compute);
++            const bool ok = BindStage(r.cs, r.ud, r.flat, b3, bc, push, &why);
++            g_lens_from = g_lens_to = nil;
++            if (!ok) {
++                NoteSkip(SkipReason::CsBind);
++                return false;
++            }
++        }
++        if (tex_out == &lens_seen) tex_out = nullptr;
++    }
++    // local: 24mac: binding can flush a hazard and start another encoder. Upstream then dispatched with the game's own group
++    // counts, unchecked, and NHL 24's are sometimes garbage (millions of groups), which hangs the GPU. Check again on the
++    // new encoder and bind again after it; skip the dispatch if that is not possible.
++    if (!args && checked_args && S.be->EncoderSerial() != checked_serial) {
++        static uint32_t times = 0;
++        if (++times <= 8 || !(times & (times - 1)))
++            fprintf(stderr, "[gnm-indirect] size checked again after a new encoder, #%u: CS 0x%llx\n", times, (unsigned long long)r.addr);
++        id<MTLBuffer> ab;
++        uint64_t aoff;
++        bool ok = GuestBuffer(r.indirect_addr, 12, GuestAccess::Read, &ab, &aoff);
++        if (ok) {
++            if (S.be->OpenEncoder() != GnmEncoder::Compute) ComputeEncoder();
++            ok = ClampIndirectArgs(r.addr, ab, aoff, &checked_args, &checked_off);
++        }
++        if (ok) {
++            checked_serial = S.be->EncoderSerial();
++            S.be->SetComputePipeline(pso);
++            if (tex_out) tex_out->clear();
++            S.storage_bound.clear(), S.linear_stores.clear(), S.buffer_stores.clear();
++            Binder again{.stage = Stage::Compute, .serial = checked_serial, .textures_out = tex_out, .textures_in = tex_in};
++            if (cap::g_pass) cap::ForgetBindings(Stage::Compute);
++            ok = BindStage(r.cs, r.ud, r.flat, again, bc, push, &why) && S.be->EncoderSerial() == checked_serial;
++        }
++        if (!ok) {
++            fprintf(stderr, "[gnm-indirect] skipped CS 0x%llx: its size could not be checked\n", (unsigned long long)r.addr);
++            NoteSkip(SkipReason::CsIndirectArgs);
++            return false;
++        }
++    }
      if (args) {
          enc.DispatchIndirect(args, args_off, tg);
 +    } else if (checked_args && S.be->EncoderSerial() == checked_serial) {
@@ -5463,7 +5915,7 @@ index a106d79..236f9b3 100644
      } else if (r.indirect_addr) {
          id<MTLBuffer> ab;
          uint64_t off;
-@@ -14696,6 +15513,15 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
+@@ -14696,6 +15664,15 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
          enc.Dispatch(MTLSizeMake(r.dim_x, r.dim_y, r.dim_z), tg);
      }
      if (!forced) S.pending = true;
@@ -5479,7 +5931,7 @@ index a106d79..236f9b3 100644
      // the dispatch is encoded: its buffer stores happen. A guest memory dispatch's stores happen
      // only if its pass ran (the gate's verdict): GmRunSync and GmDispatchFast hand them on then.
      if (!r.cs->info.uses_guest_memory) FlushBufferStores();
-@@ -15332,7 +16158,7 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
+@@ -15332,7 +16309,7 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
      if (cs->bg_pso_started) return;
      cs->bg_pso_started = true;
      const std::shared_ptr<ps4gnm_kernels::Job> kjob = cs->kjob;
@@ -5488,7 +5940,7 @@ index a106d79..236f9b3 100644
      const bool store = cs->lib_stage == ps4gnm_lib_store::kKernel;
      const ps4gnm_lib_store::Key lib_key = cs->lib_key;
      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-@@ -15344,7 +16170,8 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
+@@ -15344,7 +16321,8 @@ void StartComputePsoAsync(Shader* cs, uint64_t wg) {
          MTLComputePipelineDescriptor* cpd = [MTLComputePipelineDescriptor new];
          cpd.computeFunction = fn;
          if (wg > 0 && wg <= 1024) cpd.maxTotalThreadsPerThreadgroup = (NSUInteger)wg;
@@ -5498,7 +5950,7 @@ index a106d79..236f9b3 100644
          const uint64_t ck[2] = {msl_hash, wg};
          const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
          ps4gnm_pso_archive::Attach(cpd);
-@@ -15503,9 +16330,180 @@ static MainMark Now() {
+@@ -15503,9 +16481,180 @@ static MainMark Now() {
      bool operator!=(const MainMark& o) const { return memcmp(v, o.v, sizeof(v)) != 0; }
  };
  
@@ -5679,7 +6131,7 @@ index a106d79..236f9b3 100644
      const TableReadEncoded table_read(r.table_snap);
      CommitAtJobStart();
      if (S.hung) return;
-@@ -15518,6 +16516,7 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -15518,6 +16667,7 @@ void DispatchEncode(DispatchRec*& rp) {
      const RegSnap& regs = r.regs;
      const gcn_runtime_info& rt = r.rt;
      const uint64_t addr = r.addr;
@@ -5687,7 +6139,7 @@ index a106d79..236f9b3 100644
      Shader* const cs = r.cs;
      const uint32_t dim_x = r.dim_x, dim_y = r.dim_y, dim_z = r.dim_z;
      const uint64_t indirect_addr = r.indirect_addr;
-@@ -15576,7 +16575,7 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -15576,7 +16726,7 @@ void DispatchEncode(DispatchRec*& rp) {
              // Names the kernel by its MSL hash (<hash>.metal in the MSL cache) in Instruments' Shader
              // Timeline and GPU captures, which otherwise show every guest shader as "main0".
              // Binary archive lookups ignore pipeline labels.
@@ -5696,7 +6148,7 @@ index a106d79..236f9b3 100644
              const uint64_t ck[2] = {cs->msl_hash, wg};
              const uint64_t cstable = Fnv(ck, sizeof(ck), 0x5ca1ab1e5ca1ab1eull);
              ps4gnm_pso_archive::Attach(cpd);
-@@ -15621,6 +16620,7 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -15621,6 +16771,7 @@ void DispatchEncode(DispatchRec*& rp) {
          // Metadata clears (CMASK/HTILE written by a compute shader): track instead of running
          // (shadPS4 Rasterizer::IsComputeMetaClear)
          std::vector<uint32_t>& flat = r.flat;
@@ -5704,7 +6156,7 @@ index a106d79..236f9b3 100644
          // HLE buffer copy compute shader (shadPS4 ExecuteCopyShaderHLE, pgm_hash 0xfefebf9f /
          // msl_hash 0xbbefe89a74224c0c): copies slices of a source buffer into a destination buffer
          // via a 12-byte-stride control buffer ({dst_idx, src_idx, end}). Running it as a translated
-@@ -15875,6 +16875,7 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -15875,6 +17026,7 @@ void DispatchEncode(DispatchRec*& rp) {
  
          FlushPendingTess();
          FlushDeferredHleCopies();
@@ -5712,7 +6164,7 @@ index a106d79..236f9b3 100644
          ResolveTextureHazards(cs, flat);
          PrepareDepthCompanions(cs, flat);
          const MTLSize tg = MTLSizeMake(wx, wy, wz);
-@@ -15928,6 +16929,8 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -15928,6 +17080,8 @@ void DispatchEncode(DispatchRec*& rp) {
          wr.inst = dim_y;
          wr.extra = dim_z;
          wr.dispatch = true;
@@ -5721,7 +6173,7 @@ index a106d79..236f9b3 100644
          wr.pgm = cs->info.pgm_hash;
          wr.gm = cs->info.uses_guest_memory ? (ticket ? 2 : 1) : 0;
          wr.ticket = ticket;
-@@ -16362,7 +17365,31 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
+@@ -16362,7 +17516,31 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
          static const bool async_no_fence = getenv("PS4_GNM_ASYNC_NO_FENCE") != nullptr;
          static const bool writeback_all = getenv("PS4_GNM_WRITEBACK_ALL") != nullptr;
          const bool no_fence_wait = !async_no_fence && !g_gpu_fence_state.CanSkipPresentDrain();
@@ -5753,7 +6205,7 @@ index a106d79..236f9b3 100644
          if (writeback_all) { // experiment: make every GPU surface CPU-visible
              WaitAll();
              TextureCache* tc = S.tex;
-@@ -16425,6 +17452,16 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
+@@ -16425,6 +17603,16 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
          static uint64_t presents = 0; // from GPU targets: the frame number of captures and idle tracking
          cap::EndFrame();
          S.present_idx = presents + 1;
@@ -6620,10 +7072,10 @@ index 811db3d..ea01e6f 100644
      for (int i = 0; i < n; i++) {
          // Event data is the event type (sceGnmGetEqEventType), as shadPS4's interrupt handler.
 diff --git a/pkg/runtime/modules/libScePad/ps4_pad.m b/pkg/runtime/modules/libScePad/ps4_pad.m
-index 12ccf1f..0c59d87 100644
+index 12ccf1f..d785cbe 100644
 --- a/pkg/runtime/modules/libScePad/ps4_pad.m
 +++ b/pkg/runtime/modules/libScePad/ps4_pad.m
-@@ -12,6 +12,17 @@
+@@ -12,7 +12,19 @@
  #include <time.h>
  
  #include "ps4_pad.h"
@@ -6639,9 +7091,11 @@ index 12ccf1f..0c59d87 100644
 +}
 +#define PTRACE(...) do { if (pad_input_trace()) fprintf(stderr, "[input-trace] " __VA_ARGS__); } while (0)
  #include "ps4_pad_motion.h"
++#include "ps4_nhl24_motion.h" // local
  
  #define MAX_PAD_HANDLES 4
-@@ -683,6 +694,368 @@ static void ps4_pad_control_file(uint32_t *buttons, uint8_t *lx, uint8_t *ly, ui
+ #define ORBIS_PAD_PORT_TYPE_SPECIAL 2
+@@ -683,6 +695,408 @@ static void ps4_pad_control_file(uint32_t *buttons, uint8_t *lx, uint8_t *ly, ui
    if (cur.ry >= 0) *ry = (uint8_t)cur.ry;
  }
  
@@ -6704,7 +7158,9 @@ index 12ccf1f..0c59d87 100644
 +
 +extern int ps4_nhl24_game_camera, ps4_nhl24_ask_now, ps4_nhl24_second_id;
 +static bool g_home; // local: the centre button (Xbox / PS button)
++static float g_gyro_yaw, g_finger_x, g_finger_y; // local: this read's gyro (rad/s, + = left) and first finger on the touch pad
 +static bool g_paddle; // local: a named back paddle is held: it does what the left trigger does for the camera
++float ps4_nhl24_lens_vfov; // local: first person in live play: the picture's height angle in radians, else 0 (for the lens bend)
 +static void nhl24_orbit_pad(bool view, uint32_t *buttons, uint8_t *l2, uint8_t *r2, uint8_t *lx, uint8_t *ly, uint8_t *rx, uint8_t *ry) {
 +  static int env_mode = -9;
 +  static uint32_t frames, ours, held; // ours: D-pad presses that began as camera turns, hidden from the game until let go
@@ -6733,21 +7189,27 @@ index 12ccf1f..0c59d87 100644
 +  static uint64_t face_us, face_at;
 +  static float face_x, face_z;
 +  const bool plain4 = env_mode < 0 && cameraMode == 4;
++  // X and B turn the camera and the line changes move to the D-pad: IMMERSIVE 3RD PERSON, and first person if chosen
++  // Camera control "D-pad left and right": they turn the camera, and X and B stay the game's
++  const bool dpad = (plain4 || (env_mode < 0 && cameraMode == 3)) && ps4_host_setting_camera_control() == 3;
++  const bool xb = (plain4 && !dpad) || (env_mode < 0 && cameraMode == 3 && ps4_host_setting_camera_control() == 2);
 +  // The centre button (Xbox or PS button, or the touch pad click) switches to the camera chosen in the game itself (for
 +  // example Dynamic Low), and back. X, B and the D-pad are the game's own while it is on.
 +  // Start opens the pause menu while the game still looks like live play: X and B must stay the game's until play moves again
 +  static bool opt_was, paused;
++  extern int ps4_nhl24_paused; // ps4_videoout.c: the taller view is off in the pause menu
 +  static uint64_t paused_us;
 +  static float pp[2];
 +  {
 +    const bool opt = (*buttons & ORBIS_PAD_BUTTON_OPTIONS) != 0;
 +    const uint64_t tp = get_time_micros();
-+    if (plain4 && ps4_nhl24_bap_play) {
++    if ((plain4 || cameraMode == 3) && ps4_nhl24_bap_play) {
 +      if (opt && !opt_was) paused = true, paused_us = tp;
 +      if (paused && tp - paused_us > 400000 && hypotf(ps4_nhl24_orbit.last[0] - pp[0], ps4_nhl24_orbit.last[1] - pp[1]) > 0.02f) paused = false;
 +    } else paused = false;
 +    pp[0] = ps4_nhl24_orbit.last[0], pp[1] = ps4_nhl24_orbit.last[1];
 +    opt_was = opt;
++    ps4_nhl24_paused = paused;
 +  }
 +  static bool home_was;
 +  const int two0 = plain4 ? invert >> 20 & 127 : 0;
@@ -6766,7 +7228,7 @@ index 12ccf1f..0c59d87 100644
 +    *buttons &= ~(uint32_t)ORBIS_PAD_BUTTON_TOUCH_PAD;
 +  }
 +  home_was = home;
-+  if (plain4 && ps4_nhl24_bap_play) {
++  if ((xb || dpad) && ps4_nhl24_bap_play) {
 +    const int pl = ps4_nhl24_orbit.player;
 +    if (pl != seen_player) {
 +      const int reset = invert >> 17 & 3;
@@ -6793,6 +7255,7 @@ index 12ccf1f..0c59d87 100644
 +  const int wide = (invert >> 5 & 7) <= 4 ? invert >> 5 & 7 : 0;
 +  ps4_nhl24_orbit.scale = kScale[wide];
 +  ps4_nhl24_orbit.meters = fixed_view ? 0.0f : (float)(invert >> 9 & 127) / 10.0f;
++  ps4_nhl24_lens_vfov = 0;
 +  if (!mode) {
 +    ps4_nhl24_orbit.sin = ps4_nhl24_orbit.angle = ps4_nhl24_orbit.pitch = ps4_nhl24_orbit.tilt_sin = 0;
 +    ps4_nhl24_orbit.cos = ps4_nhl24_orbit.tilt_cos = ps4_nhl24_orbit.zoom = 1;
@@ -6846,7 +7309,25 @@ index 12ccf1f..0c59d87 100644
 +    if (!wide) ps4_nhl24_orbit.scale = headUp ? 1.45f : 1.35f;
 +    if (!ps4_nhl24_bap_play) sample = 0;
 +  }
-+  if (plain4 && stick_mode) {
++  // Camera control "hold right stick press + right stick" (first person and IMMERSIVE 3RD PERSON): the right stick turns the
++  // camera only while right stick press is held, and is the game's otherwise. X, B and the D-pad stay the game's.
++  const bool held3 = (plain4 || (env_mode < 0 && cameraMode == 3)) && ps4_host_setting_camera_control() == 1;
++  if (held3 && stick_mode) {
++    in_ours = false;
++    const bool play = ps4_nhl24_bap_play && !paused && !fixed_view;
++    const bool in = play && (*buttons & ORBIS_PAD_BUTTON_R3) != 0;
++    const float x = ((float)*rx - 127.5f) / 127.5f, y = ((float)*ry - 127.5f) / 127.5f;
++    if (in) {
++      const float push = fminf(1.0f, fmaxf(0.0f, (fabsf(x) - 0.15f) / 0.8f));
++      way = (x < 0 ? -1.0f : 1.0f) * push * (0.35f + 0.65f * push);
++      let_go = true;
++    } else if (fabsf(x) < 0.2f && fabsf(y) < 0.2f) {
++      let_go = false; // a stick still pushed when the press is released must not shoot or deke
++    }
++    if (in || let_go) *rx = *ry = 128;
++    if (play) *buttons &= ~(uint32_t)ORBIS_PAD_BUTTON_R3;
++    speed = way;
++  } else if ((xb || dpad) && stick_mode) {
 +    // BAP Fixed Plus: the sticks and LT stay the game's; the camera turns with X and B (below)
 +    in_ours = false;
 +  } else if (stick_mode) {
@@ -6895,12 +7376,18 @@ index 12ccf1f..0c59d87 100644
 +  // two buttons did (defensive on X, offensive on B) move to the D-pad: left is the defensive one, right the offensive one.
 +  static float face_turn;
 +  const bool pad_view = plain4 && (invert >> 20 & 127) != 0; // View / Share is the 2nd camera toggle then: no angle reset, no Start
-+  if (plain4 && ps4_nhl24_bap_play && stick_mode && !fixed_view && !paused) {
++  if (xb && !held3 && ps4_nhl24_bap_play && stick_mode && !fixed_view && !paused) {
 +    const float t = ((*buttons & ORBIS_PAD_BUTTON_CIRCLE) ? 1.0f : 0.0f) - ((*buttons & ORBIS_PAD_BUTTON_SQUARE) ? 1.0f : 0.0f);
 +    const bool dl = (*buttons & ORBIS_PAD_BUTTON_LEFT) != 0, dr = (*buttons & ORBIS_PAD_BUTTON_RIGHT) != 0;
 +    *buttons &= ~(uint32_t)(ORBIS_PAD_BUTTON_SQUARE | ORBIS_PAD_BUTTON_CIRCLE | ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT);
 +    if (dl) *buttons |= ORBIS_PAD_BUTTON_SQUARE;
 +    if (dr) *buttons |= ORBIS_PAD_BUTTON_CIRCLE;
++    way = speed = t;
++    if (t == 0 && face_turn != 0 && invert >> 19 & 1) goal = tilt_goal = 0, zoom_goal = 1; // let go: back to the game's view
++    face_turn = t;
++  } else if (dpad && ps4_nhl24_bap_play && stick_mode && !fixed_view && !paused) {
++    const float t = ((*buttons & ORBIS_PAD_BUTTON_RIGHT) ? 1.0f : 0.0f) - ((*buttons & ORBIS_PAD_BUTTON_LEFT) ? 1.0f : 0.0f);
++    *buttons &= ~(uint32_t)(ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT);
 +    way = speed = t;
 +    if (t == 0 && face_turn != 0 && invert >> 19 & 1) goal = tilt_goal = 0, zoom_goal = 1; // let go: back to the game's view
 +    face_turn = t;
@@ -6919,6 +7406,12 @@ index 12ccf1f..0c59d87 100644
 +      }
 +    }
 +  }
++  const float fast = (invert >> 3 & 3) == 1 ? 0.6f : (invert >> 3 & 3) == 2 ? 1.5f : 1.0f;
++  // Extra camera control (gyro or touch pad), first person and IMMERSIVE 3RD PERSON: turns only left and right
++  static Ps4Nhl24Swipe swipe;
++  const float extra = ps4_nhl24_extra_turn(&swipe, ps4_host_setting_camera_motion(), g_gyro_yaw, g_finger_x, g_finger_y, dt);
++  if ((plain4 || cameraMode == 3) && ps4_nhl24_bap_play && !paused && !fixed_view)
++    goal += dir * extra * (ps4_host_setting_camera_motion() == 1 ? fast : 1.0f); // Look speed scales the gyro, not the swipe
 +  if (fixed_view) goal = tilt_goal = 0, zoom_goal = 1, speed = 0;
 +  if (!pad_view && view && !view_was && live && !hold) {
 +    view_ours = true;
@@ -6931,10 +7424,9 @@ index 12ccf1f..0c59d87 100644
 +  if (!pad_view && view && !view_ours) *buttons |= ORBIS_PAD_BUTTON_OPTIONS;
 +  // Up and down: looks up and down, up to 100 degrees a second, or zooms. Then up is closer, down is farther: from
 +  // about 1.5 to 6 m, and it stays there.
-+  const bool first = env_mode < 0 && ps4_host_setting_camera() == 3, look = first || invert & 4;
-+  const float fast = (invert >> 3 & 3) == 1 ? 0.6f : (invert >> 3 & 3) == 2 ? 1.5f : 1.0f;
++  const bool first = env_mode < 0 && ps4_host_setting_camera() == 3, look = !first && invert & 4; // first person: up and down do nothing
 +  tilt_goal = look ? fmaxf(first ? -0.85f : -0.7f, fminf(first ? 1.1f : 0.6f, tilt_goal + dir_up * up * 1.75f * fast * dt)) : 0;
-+  if (invert >> 16 & 1) zoom_goal = 1;
++  if (first || invert >> 16 & 1) zoom_goal = 1;
 +  else if (!look) zoom_goal = fmaxf(0.35f, fminf(1.5f, zoom_goal * expf(-1.5f * up * dt)));
 +  zoom += (zoom_goal - zoom) * fminf(1.0f, dt * 12.0f);
 +  if (zoom_goal == 1 && fabsf(zoom - 1) < 0.002f) zoom = 1;
@@ -6998,11 +7490,13 @@ index 12ccf1f..0c59d87 100644
 +  }
 +  ps4_nhl24_orbit.fov = (fov > 0 ? fov : kFirst[wide]) / 57.29578f;
 +  ps4_nhl24_orbit.ahead = ahead;
-+  ps4_nhl24_orbit.pitch = first ? below - tilt : -tilt; // the game counts looking down as more
++  const int head = (invert >> 27 & 15) * 5; // the head angle chosen in Settings, 0 the default
++  ps4_nhl24_orbit.pitch = first ? (head ? head / 57.29578f : below) - tilt : -tilt; // the game counts looking down as more
 +  ps4_nhl24_orbit.tilt_sin = sinf(tilt);
 +  ps4_nhl24_orbit.tilt_cos = cosf(tilt);
 +  ps4_nhl24_orbit.zoom = zoom;
 +  ps4_nhl24_orbit.eye = first ? eye : 0;
++  ps4_nhl24_lens_vfov = first && ps4_nhl24_bap_play ? ps4_nhl24_orbit.fov : 0;
 +  ps4_nhl24_orbit.on = first || a != 0 || tilt != 0 || zoom != 1 || ps4_nhl24_orbit.meters > 0;
 +  if (live) nhl24_orbit_steer(now, a, lx, ly);
 +}
@@ -7010,7 +7504,7 @@ index 12ccf1f..0c59d87 100644
  int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
    if (!data)
      return -EINVAL;
-@@ -825,6 +1198,7 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
+@@ -825,6 +1239,7 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
  
    PadMotionSample motion = virtual_sample(script_us);
    ps4_pad_touch_input touch_in = {{0, 0}, {0, 0}, false, false};
@@ -7018,7 +7512,7 @@ index 12ccf1f..0c59d87 100644
    @autoreleasepool {
      GCController *controller = pad_controller();
      rumble_sync(controller);
-@@ -841,14 +1215,16 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
+@@ -841,14 +1256,16 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
        if (gp.dpad.right.isPressed)
          buttons |= ORBIS_PAD_BUTTON_RIGHT;
  
@@ -7039,7 +7533,7 @@ index 12ccf1f..0c59d87 100644
  
        if (gp.leftShoulder.isPressed)
          buttons |= ORBIS_PAD_BUTTON_L1;
-@@ -878,10 +1254,12 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
+@@ -878,10 +1295,12 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
          buttons |= ORBIS_PAD_BUTTON_R3;
        }
  
@@ -7056,7 +7550,7 @@ index 12ccf1f..0c59d87 100644
  
        float stickX = gp.leftThumbstick.xAxis.value;
        float stickY = gp.leftThumbstick.yAxis.value;
-@@ -894,6 +1272,21 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
+@@ -894,6 +1313,21 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
        ry = (uint8_t)((-rstickY + 1.0f) * 127.5f);
      }
      if (controller) {
@@ -7078,15 +7572,26 @@ index 12ccf1f..0c59d87 100644
        // DualShock 4 / DualSense touch pad: its click and up to two fingers
        GCPhysicalInputProfile *prof = controller.physicalInputProfile;
        if (prof.buttons[GCInputDualShockTouchpadButton].isPressed) buttons |= ORBIS_PAD_BUTTON_TOUCH_PAD;
-@@ -940,6 +1333,7 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
+@@ -921,7 +1355,7 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
+                 controller.vendorName.UTF8String, controller.productCategory.UTF8String);
+       }
+     }
+-    if (gm && slot->motion.on) {
++    if (gm && (slot->motion.on || ps4_host_setting_camera_motion() == 1)) {
+       // Turn the controller's sensors on once per controller (a controller that refuses stays
+       // off, and the virtual pad is used).
+       static GCController *sensors_requested;
+@@ -940,6 +1374,9 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
        }
      }
    }
++  g_gyro_yaw = motion.device ? (float)motion.rate.y : 0; // the virtual pad's motion does not count
++  g_finger_x = touch_in.pad_x[0], g_finger_y = touch_in.pad_y[0];
 +  nhl24_orbit_pad(view, &buttons, &l2, &r2, &lx, &ly, &rx, &ry);
    PadMotionOut mo;
    pad_motion_update(&slot->motion, &motion, script_us, &mo);
    data->quat = (vec_float4){mo.quat[0], mo.quat[1], mo.quat[2], mo.quat[3]};
-@@ -1005,6 +1399,7 @@ void shim_scePadOpen(GuestContext *ctx) {
+@@ -1005,6 +1442,7 @@ void shim_scePadOpen(GuestContext *ctx) {
    void *param = paramGuest ? (void *)(ctx->mem_base + paramGuest) : NULL;
  
    int32_t ret = scePadOpen(userId, type, index, param);
@@ -7094,7 +7599,7 @@ index 12ccf1f..0c59d87 100644
    ctx->rax = (uint64_t)(int64_t)ret;
    SHIM_RETURN();
  }
-@@ -1023,6 +1418,18 @@ void shim_scePadReadState(GuestContext *ctx) {
+@@ -1023,6 +1461,18 @@ void shim_scePadReadState(GuestContext *ctx) {
        dataGuest ? (OrbisPadData *)(ctx->mem_base + dataGuest) : NULL;
  
    int32_t ret = scePadReadState(handle, data);
@@ -7113,7 +7618,7 @@ index 12ccf1f..0c59d87 100644
    ctx->rax = (uint64_t)(int64_t)ret;
    SHIM_RETURN();
  }
-@@ -1035,6 +1442,18 @@ void shim_scePadRead(GuestContext *ctx) {
+@@ -1035,6 +1485,18 @@ void shim_scePadRead(GuestContext *ctx) {
        dataGuest ? (OrbisPadData *)(ctx->mem_base + dataGuest) : NULL;
  
    int32_t ret = scePadRead(handle, data, count);
@@ -7132,7 +7637,7 @@ index 12ccf1f..0c59d87 100644
    ctx->rax = (uint64_t)(int64_t)ret;
    SHIM_RETURN();
  }
-@@ -1056,7 +1475,9 @@ void shim_scePadGetHandle(GuestContext *ctx) {
+@@ -1056,7 +1518,9 @@ void shim_scePadGetHandle(GuestContext *ctx) {
    int32_t userID = (int32_t)ctx->rdi;
    int32_t type = (int32_t)ctx->rsi;
    int32_t index = (int32_t)ctx->rdx;
@@ -7143,7 +7648,7 @@ index 12ccf1f..0c59d87 100644
    SHIM_RETURN();
  }
  
-@@ -1349,7 +1770,9 @@ void shim_scePadOpenExt(GuestContext *ctx) {
+@@ -1349,7 +1813,9 @@ void shim_scePadOpenExt(GuestContext *ctx) {
      int32_t type = (int32_t)ctx->rsi;
      int32_t index = (int32_t)ctx->rdx;
      const void *param = ctx->rcx ? (const void *)(ctx->mem_base + ctx->rcx) : NULL;
@@ -7257,7 +7762,7 @@ index eccbc57..1154225 100644
  }
  
 diff --git a/pkg/runtime/modules/libSceSystemService/ps4_settings.m b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
-index d4e05db..e8d5948 100644
+index d4e05db..377a74e 100644
 --- a/pkg/runtime/modules/libSceSystemService/ps4_settings.m
 +++ b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
 @@ -4,13 +4,14 @@
@@ -7285,7 +7790,7 @@ index d4e05db..e8d5948 100644
  #include <stdatomic.h>
  #include <stdbool.h>
  #include <stdio.h>
-@@ -87,11 +89,30 @@ int ps4_host_ui_language(void) {
+@@ -87,11 +89,31 @@ int ps4_host_ui_language(void) {
  
  // The stored choice, and the values in use: environment variables override the choice, and a
  // changed language or Pro mode is in use after a restart.
@@ -7298,11 +7803,12 @@ index d4e05db..e8d5948 100644
 +static int g_quiet, g_halfrate; // local: test switches, environment only
 +#define GFX_LIVE (PS4_GFX_NO_CROWD | PS4_GFX_NO_LIGHTS | PS4_GFX_RES)
 +static atomic_int g_fill; // local: changes at once
-+static atomic_int g_camera, g_invert, g_frost; // local: change at once
++static atomic_int g_camera, g_invert, g_frost, g_cam_motion, g_cam_control, g_cam_lens; // local: change at once
 +static int cam_stick(const Ps4SettingsFile *s) {
 +    return (s->cam_x != 0) | (s->cam_y != 0) << 1 | (s->cam_ud == 1) << 2 | (s->cam_speed >= 0 && s->cam_speed <= 2 ? s->cam_speed : 0) << 3 |
 +           (s->cam_fov >= 0 && s->cam_fov <= 4 ? s->cam_fov : 0) << 5 |
-+           (s->cam_dist >= 10 && s->cam_dist <= 100 ? s->cam_dist : 0) << 9 | (s->cam_ud == 2) << 16 | 1 << 17 /* new possession: the game's view, no longer a choice */ | (s->cam_two >= 0 && s->cam_two <= 99 ? s->cam_two : 0) << 20;
++           (s->cam_dist >= 10 && s->cam_dist <= 100 ? s->cam_dist : 0) << 9 | (s->cam_ud == 2) << 16 | 1 << 17 /* new possession: the game's view, no longer a choice */ | (s->cam_two >= 0 && s->cam_two <= 99 ? s->cam_two : 0) << 20 |
++           (s->cam_head >= 10 && s->cam_head <= 45 ? s->cam_head / 5 : 0) << 27;
 +}
 +static int g_mailbox; // local: present mode mailbox in use
 +static int g_lang, g_pro, g_metal; // g_metal: the renderer in use (3 or 4, 0 default)
@@ -7320,7 +7826,7 @@ index d4e05db..e8d5948 100644
  
  static bool env_set(const char *name) {
      const char *e = getenv(name);
-@@ -132,15 +153,198 @@ static bool save_settings(const Ps4SettingsFile *s) {
+@@ -132,15 +154,212 @@ static bool save_settings(const Ps4SettingsFile *s) {
      return alert;
  }
  
@@ -7335,7 +7841,7 @@ index d4e05db..e8d5948 100644
 +@property(nonatomic) NSPopUpButton *sharpen; // tags 0..3
 +@property(nonatomic) NSButton *pro, *upscale, *hud, *vibration, *swap_face, *nextgame, *remember;
 +@property(nonatomic) NSPopUpButton *fill; // local: tags 0..2
-+@property(nonatomic) NSPopUpButton *camera, *follow, *cam_x, *cam_y, *cam_ud, *cam_speed, *cam_fov, *cam_dist, *cam_new, *cam_rel, *cam_two; // local: tags 0..2, and 0 (normal) and 1 (inverted)
++@property(nonatomic) NSPopUpButton *camera, *follow, *cam_x, *cam_y, *cam_ud, *cam_speed, *cam_fov, *cam_dist, *cam_new, *cam_rel, *cam_two, *cam_head, *cam_motion, *cam_control, *cam_lens; // local: tags 0..2, and 0 (normal) and 1 (inverted)
 +@property(nonatomic) NSPopUpButton *mailbox; // local: tags 0 (default) and 1
 +@property(nonatomic) NSPopUpButton *preset;  // local: tags PS4_PRESET_*
 +@property(nonatomic) NSArray<NSPopUpButton *> *gfx; // local: one per PS4_GFX_* bit, in order; tags 0 (Normal) and 1 (Lofi); the last, the resolution, has two bits
@@ -7425,15 +7931,26 @@ index d4e05db..e8d5948 100644
 +    NSString *guide;
 +    switch (c) {
 +        case 1: guide = @"The Be A Pro camera follows your controlled skater, even in Play Now. Switch players and the view moves with you. The right stick keeps its usual hockey controls."; break;
-+        case 3: guide = @"Look through your skater’s eyes. The right stick always looks around during play. Choose Hybrid controls in NHL 24 to shoot with buttons. Press Share or View to reset the angle."; break;
++        case 3: guide = @"Recommended: choose the Hybrid control layout in NHL 24, so you can shoot with buttons. Skill Stick does not work here, because the right stick moves the camera."; break;
 +        case 4: guide = @"Full Manual Vision Control, the most immersive way to play: look around the ice yourself and keep your eyes on the play.\n\nHold the face buttons shown in the layout below to turn the camera. Use D-pad left for defensive line changes and D-pad right for offensive line changes. Both sticks and LT / L2 keep their usual functions.\n\nThe View button (Share on PlayStation, or the touch pad) can switch to your NHL 24 camera and back (see 2nd Camera Toggle below)."; break;
 +        case 5: guide = @"The view follows skating direction and pulls back at speed. Hold LT/L2 and move the right stick to lock a new view. Release to shoot or deke. Click the right stick (R3) to switch between locked and automatic tracking."; break;
 +        case 6: guide = @"Scan with LT/L2 + right stick. Release to keep your view. Click the right stick (R3) to recenter along your skating path. Switching skaters resets the view. The camera uses movement to estimate facing, so backskating can turn it around. No puck tracking or automatic zoom."; break;
 +        default: guide = @"Choose your camera in NHL 24. To adjust distance, field of view or manual look controls here, choose a 24mac camera."; break;
 +    }
++    const BOOL r3 = self.cam_control.selectedTag == 1;
++    if (c == 3 && self.cam_control.selectedTag == 2) guide = @"Hold X (Square) to turn left or B (Circle) to turn right. Use D-pad left for defensive line changes and D-pad right for offensive line changes.\n\nSkill Stick works with this camera control.";
++    if (r3 && c == 3) guide = @"Skill Stick works with this camera control: the camera moves only while you hold right stick press.\n\nRecommended: if your controller has back paddles, map one to right stick press.";
++    if (r3 && c == 4) guide = @"Hold right stick press and move the right stick left or right to turn the camera. Let go and the right stick goes back to hockey, so Skill Stick works. X, B and the D-pad keep their usual functions.\n\nRecommended: if your controller has back paddles, map one to right stick press.\n\nThe View button can switch to your NHL 24 camera and back (see 2nd Camera Toggle below).";
++    const BOOL dp = self.cam_control.selectedTag == 3;
++    if (dp && c == 3) guide = @"Press D-pad left or right to turn the camera. X (Square) and B (Circle) keep their usual line changes.\n\nSkill Stick works with this camera control.";
++    if (dp && c == 4) guide = @"Press D-pad left or right to turn the camera. X (Square), B (Circle), both sticks and LT / L2 keep their usual functions.\n\nThe View button can switch to your NHL 24 camera and back (see 2nd Camera Toggle below).";
++    [self.cam_control.menu itemWithTag:0].title = c == 3 ? @"Right stick looks around (default)" : @"X and B turn the camera (default)";
++    self.cam_control.enabled = c == 3 || c == 4;
++    [self.cam_control.menu itemWithTag:2].hidden = c != 3; // IMMERSIVE 3RD PERSON has X and B as its usual controls
++    if (c != 3 && self.cam_control.selectedTag == 2) [self.cam_control selectItemWithTag:0];
 +    self.cam_help.stringValue = guide;
 +    {
-+        const BOOL pic = c == 4 && self.cam_pic.image;
++        const BOOL pic = c == 4 && self.cam_control.selectedTag == 0 && self.cam_pic.image;
 +        NSGridView *g = (id)self.cam_help.superview;
 +        if ([g isKindOfClass:NSGridView.class]) [g cellForView:self.cam_help].row.hidden = pic;
 +        g = (id)self.cam_pic.superview;
@@ -7443,6 +7960,9 @@ index d4e05db..e8d5948 100644
 +    [self.cam_dist.menu itemWithTag:0].title = c == 6 ? @"3.5 m (default)" : c == 5 ? @"4.5 m + speed zoom (default)" : @"Game distance, about 3 to 7 m (default)";
 +    [self.cam_fov.menu itemWithTag:0].title = c == 6 ? @"1.45× (default)" : c == 5 ? @"1.35× (default)" : c == 3 ? @"70° (default)" : @"Normal (default)";
 +    self.cam_fov.enabled = c >= 1;
++    self.cam_head.enabled = c == 3;
++    self.cam_lens.enabled = c == 3;
++    self.cam_motion.enabled = c == 3 || c == 4;
 +    self.cam_dist.enabled = c == 1 || c >= 4;
 +    self.cam_x.enabled = self.cam_speed.enabled = c >= 2;
 +    self.cam_new.enabled = self.cam_rel.enabled = self.cam_two.enabled = c == 4;
@@ -7453,7 +7973,7 @@ index d4e05db..e8d5948 100644
 +- (void)resetSection:(NSButton *)button {
 +    switch (button.tag) {
 +        case 2: if (!g_locked.camera) { [self.camera selectItemWithTag:0]; [self.follow selectItemWithTag:4]; }
-+            for (NSPopUpButton *b in @[self.cam_dist,self.cam_fov,self.cam_ud,self.cam_speed,self.cam_x,self.cam_y,self.cam_new,self.cam_rel,self.cam_two]) [b selectItemWithTag:0]; break;
++            for (NSPopUpButton *b in @[self.cam_dist,self.cam_fov,self.cam_ud,self.cam_speed,self.cam_x,self.cam_y,self.cam_new,self.cam_rel,self.cam_two,self.cam_head,self.cam_motion,self.cam_control,self.cam_lens]) [b selectItemWithTag:0]; break;
 +        case 3: if (!g_locked.nextgame) self.nextgame.state=1;
 +            if (!g_locked.swap_face) self.swap_face.state=0;
 +            if (!g_locked.vibration) self.vibration.state=0; break;
@@ -7470,7 +7990,7 @@ index d4e05db..e8d5948 100644
 +- (void)livePicked:(id)sender {
 +    (void)sender;
 +    [self cameraRows];
-+    for (NSPopUpButton *control in @[self.follow,self.cam_dist,self.cam_fov,self.cam_ud,self.cam_speed,self.cam_x,self.cam_y,self.cam_new,self.cam_rel,self.cam_two]) {
++    for (NSPopUpButton *control in @[self.follow,self.cam_control,self.cam_lens,self.cam_head,self.cam_motion,self.cam_dist,self.cam_fov,self.cam_ud,self.cam_speed,self.cam_x,self.cam_y,self.cam_new,self.cam_rel,self.cam_two]) {
 +        NSGridView *grid=(id)control.superview;
 +        if ([grid isKindOfClass:NSGridView.class]) [grid cellForView:control].row.hidden=!control.enabled;
 +    }
@@ -7522,7 +8042,7 @@ index d4e05db..e8d5948 100644
  static NSButton *checkbox(Ps4SettingsText id, bool on, bool locked) {
      NSButton *b = [NSButton checkboxWithTitle:text(id) target:nil action:nil];
      b.state = on ? NSControlStateValueOn : NSControlStateValueOff;
-@@ -148,6 +352,119 @@ @implementation PS4SettingsForm
+@@ -148,6 +367,121 @@ @implementation PS4SettingsForm
      return b;
  }
  
@@ -7548,7 +8068,9 @@ index d4e05db..e8d5948 100644
 +    f.fill.toolTip = @"The game's picture is wider than a MacBook screen.\n\n"
 +                      "• Black bars: the whole picture.\n"
 +                      "• Crop: zooms in and cuts a little off the left and right. Scores or menus at the edge may be cut.\n"
-+                      "• Stretch: nothing is cut, but everything looks slightly taller.\n\n"
++                      "• Stretch: nothing is cut, but everything looks slightly taller.\n"
++                      "• MacBook ratio: during a match, shows more ice and fills more of the screen. Nothing is cut off; the scoreboard "
++                      "and graphics look slightly taller. Menus stay 16:9.\n\n"
 +                      "Applies at once.";
 +    f.sharpen.toolTip = @"Makes edges crisper. Too much can look grainy. Costs a little GPU time. Applies at once.";
 +    f.metal.toolTip = @"The Apple graphics system the game is drawn with. Metal 3 is the default. Try Metal 4 only if "
@@ -7642,7 +8164,7 @@ index d4e05db..e8d5948 100644
  // The settings window showing s; in_game adds what only applies while the game runs.
  static PS4SettingsForm *make_form(const Ps4SettingsFile *s, bool in_game) {
      PS4SettingsForm *f = [[PS4SettingsForm alloc] init];
-@@ -168,23 +485,280 @@ @implementation PS4SettingsForm
+@@ -168,23 +502,316 @@ @implementation PS4SettingsForm
      f.lang.enabled = !g_locked.lang;
      f.lang.accessibilityLabel = text(ST_LANGUAGE);
  
@@ -7696,8 +8218,10 @@ index d4e05db..e8d5948 100644
 +            [f.fill addItemWithTitle:text(names[i])];
 +            f.fill.lastItem.tag = i;
 +        }
++        [f.fill addItemWithTitle:@"MacBook ratio"]; // local
++        f.fill.lastItem.tag = 3;
 +    }
-+    [f.fill selectItemWithTag:s->fill >= 0 && s->fill <= 2 ? s->fill : 0];
++    [f.fill selectItemWithTag:s->fill >= 0 && s->fill <= 3 ? s->fill : 0];
 +    f.fill.enabled = !g_locked.fill;
 +    f.fill.accessibilityLabel = text(ST_FILL);
      f.hud = checkbox(ST_HUD, s->hud, g_locked.hud);
@@ -7729,7 +8253,7 @@ index d4e05db..e8d5948 100644
 +    f.cam_two = choice(@"2nd Camera Toggle:", @"Off (default)", @"The camera chosen in NHL 24", false, false);
 +    f.cam_two.lastItem.tag = 99;
 +    {
-+        static const struct { int id; const char *name; } kNhlCameras[] = {{3, "Classic"}, {1, "Action"}, {2, "Ice"}, {4, "Overhead"}, {5, "Broadcast"}, {11, "Broadcast TV 1"}, {12, "Broadcast TV 2"}, {16, "Action 3D 1"}, {17, "Action 3D 2"}};
++        static const struct { int id; const char *name; } kNhlCameras[] = {{3, "Classic"}, {1, "Action"}, {2, "Ice"}, {4, "Overhead"}, {5, "Broadcast"}, {11, "Broadcast TV 1"}, {12, "Broadcast TV 2"}, {13, "Dynamic Low"}, {14, "Dynamic Medium"}, {15, "Dynamic High"}, {16, "Action 3D 1"}, {17, "Action 3D 2"}};
 +        for (size_t i = 0; i < sizeof(kNhlCameras) / sizeof(kNhlCameras[0]); i++) {
 +            [f.cam_two addItemWithTitle:[NSString stringWithUTF8String:kNhlCameras[i].name]];
 +            f.cam_two.lastItem.tag = kNhlCameras[i].id;
@@ -7776,6 +8300,38 @@ index d4e05db..e8d5948 100644
 +    }
 +    [f.cam_fov selectItemWithTag:s->cam_fov >= 0 && s->cam_fov <= 4 ? s->cam_fov : 0];
 +    f.cam_fov.accessibilityLabel = @"Field of view:";
++    f.cam_head = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    f.cam_head.autoenablesItems = NO;
++    {
++        NSString *const names[7] = {@"15°: looks farther up the ice", @"20°", @"25° (default)", @"30°", @"35°", @"40°", @"45°: looks down at the stick"};
++        const int tags[7] = {15, 20, 0, 30, 35, 40, 45};
++        for (int i = 0; i < 7; i++) {
++            [f.cam_head addItemWithTitle:names[i]];
++            f.cam_head.lastItem.tag = tags[i];
++        }
++    }
++    [f.cam_head selectItemWithTag:s->cam_head];
++    if (f.cam_head.selectedTag != s->cam_head) [f.cam_head selectItemWithTag:0];
++    f.cam_head.accessibilityLabel = @"Head downward tilt:";
++    f.cam_head.toolTip = @"How far down your skater looks in first person. A bigger number shows more of the stick and puck; a smaller one shows more of the ice ahead. Applies at once.";
++    f.cam_motion = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    [f.cam_motion addItemsWithTitles:@[@"Off (default)", @"Gyro: turn the controller (experimental)", @"Touch pad: swipe left or right (experimental)"]];
++    for (NSInteger i = 0; i < 3; i++) [f.cam_motion itemAtIndex:i].tag = i;
++    [f.cam_motion selectItemWithTag:s->cam_motion >= 0 && s->cam_motion <= 2 ? s->cam_motion : 0];
++    f.cam_motion.accessibilityLabel = @"Extra camera control:";
++    f.cam_motion.toolTip = @"Another way to turn the camera during play, on top of the usual controls.\n\nGyro: turn the controller left or right. Needs a controller with motion sensors, such as a PlayStation controller.\n\nTouch pad: swipe across it. PlayStation controllers only.\n\nXbox controllers have neither.";
++    f.cam_control = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    [f.cam_control addItemsWithTitles:@[@"Usual controls (default)", @"Hold right stick press + right stick (paddle map recommended)", @"X and B turn the camera", @"D-pad left and right turn the camera"]];
++    for (NSInteger i = 0; i < 4; i++) [f.cam_control itemAtIndex:i].tag = i;
++    [f.cam_control selectItemWithTag:s->cam_control >= 0 && s->cam_control <= 3 ? s->cam_control : 0];
++    f.cam_control.accessibilityLabel = @"Camera control:";
++    f.cam_control.toolTip = @"How you move the camera during play.\n\nThe second choice moves the camera only while you hold right stick press. Recommended: if your controller has back paddles, map one to right stick press. During play, the game no longer receives right stick press.";
++    f.cam_lens = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++    [f.cam_lens addItemsWithTitles:@[@"Off (default)", @"Mild", @"Medium", @"Strong"]];
++    for (NSInteger i = 0; i < 4; i++) [f.cam_lens itemAtIndex:i].tag = i;
++    [f.cam_lens selectItemWithTag:s->cam_lens >= 0 && s->cam_lens <= 3 ? s->cam_lens : 0];
++    f.cam_lens.accessibilityLabel = @"Lens bend (experimental):";
++    f.cam_lens.toolTip = @"Reduces the stretched look of a wide field of view in first person. Try it with Wider or Widest.\n\nIt trims a little from the top and bottom of the middle of the picture. The scoreboard and menus stay flat. Applies at once.";
 +    f.cam_help = [NSTextField wrappingLabelWithString:@""];
 +    for (NSTextField *note in @[f.cam_help]) {
 +        note.font = [NSFont systemFontOfSize:12];
@@ -7852,7 +8408,7 @@ index d4e05db..e8d5948 100644
 +    game_res.action = @selector(optionPicked:);
 +    [gfx addObject:game_res];
 +    f.gfx = gfx;
-+    for (NSControl *c in @[ f.fill, f.res, f.sharpen, f.hud, f.vibration, f.swap_face, f.camera, f.follow, f.cam_x, f.cam_y, f.cam_ud, f.cam_speed, f.cam_fov, f.cam_dist, f.cam_new, f.cam_rel, f.cam_two ]) {
++    for (NSControl *c in @[ f.fill, f.res, f.sharpen, f.hud, f.vibration, f.swap_face, f.camera, f.follow, f.cam_x, f.cam_y, f.cam_ud, f.cam_speed, f.cam_fov, f.cam_dist, f.cam_new, f.cam_rel, f.cam_two, f.cam_head, f.cam_motion, f.cam_control, f.cam_lens ]) {
 +        c.target = f;
 +        c.action = @selector(livePicked:);
 +    }
@@ -7865,7 +8421,7 @@ index d4e05db..e8d5948 100644
 +            [fb addObject:b];
          }
 +        f.fb = fb;
-     }
++    }
 +    set_tips(f);
 +
 +    NSMutableArray<NSArray<NSView *> *> *rows = [NSMutableArray arrayWithObject:row(@"Preset:", f.preset)];
@@ -7889,7 +8445,9 @@ index d4e05db..e8d5948 100644
 +    };
 +    [tabs addTabViewItem:tab(@"Main",@[
 +        intro(@"Choose how the finished picture appears on your screen. Adjust output resolution, screen fit, sharpness and frame timing."),
-+        row(text(ST_FILL),f.fill),row(@"Output resolution",f.res),row(text(ST_SHARPEN),f.sharpen),
++        row(text(ST_FILL),f.fill),
++        intro(@"MacBook ratio: in a match, more ice and a fuller screen. Nothing is cut off; the scoreboard and graphics look slightly taller. Menus stay 16:9."), // local
++        row(@"Output resolution",f.res),row(text(ST_SHARPEN),f.sharpen),
 +        row(@"Frame sync",f.mailbox),row(nil,f.hud),
 +        row(text(ST_LANGUAGE),f.lang),row(text(ST_RENDERER),f.metal),row(nil,f.pro),reset(5)])];
 +    [rows insertObject:intro(@"Choose how the game draws each frame before scaling it for your screen. Lower render resolution or reduce detail to improve frame rate.") atIndex:0];
@@ -7899,7 +8457,7 @@ index d4e05db..e8d5948 100644
 +        [tabs addTabViewItem:tab(@"Gameplay",@[
 +            row(nil,f.nextgame),row(@"Controller",f.vibration),row(nil,f.swap_face),
 +            reset(3)])];
-+        [tabs addTabViewItem:tab(@"Camera",@[row(@"Camera",f.camera),f.cam_help_row,row(nil,f.cam_pic),row(@"Distance",f.cam_dist),row(@"Field of view",f.cam_fov),row(@"Look speed",f.cam_speed),row(@"2nd Camera Toggle",f.cam_two),reset(2)])];
++        [tabs addTabViewItem:tab(@"Camera",@[row(@"Camera",f.camera),row(@"Camera control",f.cam_control),f.cam_help_row,row(nil,f.cam_pic),row(@"Distance",f.cam_dist),row(@"Field of view",f.cam_fov),row(@"Lens bend (experimental)",f.cam_lens),row(@"Head downward tilt",f.cam_head),row(@"Extra camera control",f.cam_motion),row(@"Look speed",f.cam_speed),row(@"2nd Camera Toggle",f.cam_two),reset(2)])];
 +        NSMutableArray *fbrows = [NSMutableArray array];
 +        NSTextField *warn = [NSTextField wrappingLabelWithString:@"Experimental: the game engine's own switches. Tick one to turn that effect off while you play, for more fps. Some effects may look different, and a few may do nothing."];
 +        warn.font = [NSFont systemFontOfSize:12];
@@ -7911,7 +8469,7 @@ index d4e05db..e8d5948 100644
 +        for (NSUInteger i = 0; i < f.fb.count; i++) [fbrows addObject:row(i ? nil : @"Turn off", f.fb[i])];
 +        [fbrows addObject:reset(7)];
 +        [tabs addTabViewItem:tab(@"Frostbite", fbrows)];
-+    }
+     }
 +    if (!is_nhl24()) [tabs addTabViewItem:tab(@"Controls",@[row(nil,f.vibration),row(nil,f.swap_face)])];
 +    NSSize page = NSZeroSize;
 +    for (NSTabViewItem *it in tabs.tabViewItems) {
@@ -7934,7 +8492,7 @@ index d4e05db..e8d5948 100644
      const NSSize size = stack.fittingSize;
      stack.frame = NSMakeRect(0, 0, MAX(size.width, 300), size.height);
      f.alert.accessoryView = stack;
-@@ -200,9 +774,34 @@ @implementation PS4SettingsForm
+@@ -200,9 +827,38 @@ @implementation PS4SettingsForm
  static void read_form(PS4SettingsForm *f, Ps4SettingsFile *s) {
      if (!g_locked.lang) s->lang = (int)f.lang.selectedTag;
      if (!g_locked.pro) s->pro = f.pro.state == NSControlStateValueOn;
@@ -7961,6 +8519,10 @@ index d4e05db..e8d5948 100644
 +    s->cam_new = (int)f.cam_new.selectedTag;
 +    s->cam_rel = (int)f.cam_rel.selectedTag;
 +    s->cam_two = (int)f.cam_two.selectedTag;
++    s->cam_head = (int)f.cam_head.selectedTag;
++    s->cam_motion = (int)f.cam_motion.selectedTag;
++    s->cam_control = (int)f.cam_control.selectedTag;
++    s->cam_lens = (int)f.cam_lens.selectedTag;
 +    s->frostbite = 0;
 +    for (NSUInteger i = 0; i < f.fb.count; i++) s->frostbite |= (f.fb[i].state == NSControlStateValueOn) << i;
 +    s->cam_fov = (int)f.cam_fov.selectedTag;
@@ -7970,7 +8532,7 @@ index d4e05db..e8d5948 100644
  }
  
  // What the form shows: the stored choice, and the value in use for an option the environment sets.
-@@ -210,9 +809,16 @@ static Ps4SettingsFile shown_settings(const Ps4SettingsFile *stored) {
+@@ -210,9 +866,16 @@ static Ps4SettingsFile shown_settings(const Ps4SettingsFile *stored) {
      Ps4SettingsFile s = *stored;
      if (g_locked.lang) s.lang = g_lang;
      if (g_locked.pro) s.pro = g_pro;
@@ -7987,7 +8549,7 @@ index d4e05db..e8d5948 100644
      return s;
  }
  
-@@ -223,12 +829,23 @@ static void show_startup_dialog(Ps4SettingsFile *s) {
+@@ -223,12 +886,23 @@ static void show_startup_dialog(Ps4SettingsFile *s) {
          const Ps4SettingsFile shown = shown_settings(s);
          PS4SettingsForm *f = make_form(&shown, false);
          [NSApp activateIgnoringOtherApps:YES];
@@ -8012,7 +8574,7 @@ index d4e05db..e8d5948 100644
  void ps4_host_settings_init(void) {
      if (g_settings_ready) return;
      char dir[1500], key[256], base[256];
-@@ -246,14 +863,71 @@ void ps4_host_settings_init(void) {
+@@ -246,14 +920,71 @@ void ps4_host_settings_init(void) {
      g_locked.upscale = env_set("PS4_UPSCALE");
      g_locked.hud = env_set("MTL_HUD_ENABLED");
      g_locked.vibration = env_set("PS4_VIBRATION");
@@ -8027,7 +8589,7 @@ index d4e05db..e8d5948 100644
 +    g_locked.fill = env_set("PS4_FILL"); // 0, 1 crop, 2 stretch
 +    if (g_locked.fill) {
 +        const int v = atoi(getenv("PS4_FILL"));
-+        atomic_store(&g_fill, v >= 0 && v <= 2 ? v : 0);
++        atomic_store(&g_fill, v >= 0 && v <= 3 ? v : 0);
 +    }
 +    g_locked.mailbox = env_set("PS4_PRESENT_MODE");
 +    // local: PS4_PRESET=normal|balanced|lofi|custom1..3 picks the preset for this run; the older switches set single options
@@ -8086,7 +8648,7 @@ index d4e05db..e8d5948 100644
      if ((!stored || option_held) && ps4_host_settings_available() && !getenv("PS4_LANG")) {
          if ([NSThread isMainThread]) {
              show_startup_dialog(&s);
-@@ -266,13 +940,42 @@ void ps4_host_settings_init(void) {
+@@ -266,13 +997,45 @@ void ps4_host_settings_init(void) {
      g_stored = s;
      if (!g_locked.lang) g_lang = s.lang;
      if (!g_locked.pro) g_pro = s.pro;
@@ -8094,6 +8656,9 @@ index d4e05db..e8d5948 100644
 +    if (!g_locked.fill) atomic_store(&g_fill, s.fill);
 +    if (!g_locked.camera) atomic_store(&g_camera, s.camera);
 +    atomic_store(&g_invert, cam_stick(&s));
++    atomic_store(&g_cam_motion, s.cam_motion);
++    atomic_store(&g_cam_control, s.cam_control);
++    atomic_store(&g_cam_lens, s.cam_lens);
 +    atomic_store(&g_frost, s.frostbite & 0x1fff);
 +    if (!g_locked.mailbox) g_mailbox = s.mailbox != 0;
 +    atomic_store(&g_gfx, gfx_for_game((ps4_settings_graphics(&s) & ~g_gfx_locked) | gfx_env));
@@ -8133,7 +8698,7 @@ index d4e05db..e8d5948 100644
  }
  
  bool ps4_host_settings_available(void) { return getenv("PS4_NO_DIALOGS") == NULL; }
-@@ -306,25 +1009,55 @@ static void ask_restart(NSWindow *window, void (*closed)(void)) {
+@@ -306,25 +1069,58 @@ static void ask_restart(NSWindow *window, void (*closed)(void)) {
      });
  }
  
@@ -8143,6 +8708,9 @@ index d4e05db..e8d5948 100644
 +    if (!g_locked.fill) atomic_store(&g_fill, s->fill);
 +    if (!g_locked.camera) atomic_store(&g_camera, s->camera);
 +    atomic_store(&g_invert, cam_stick(s));
++    atomic_store(&g_cam_motion, s->cam_motion);
++    atomic_store(&g_cam_control, s->cam_control);
++    atomic_store(&g_cam_lens, s->cam_lens);
 +    atomic_store(&g_frost, s->frostbite & 0x1fff);
 +    const int gfx = gfx_for_game((ps4_settings_graphics(s) & ~g_gfx_locked) | (atomic_load(&g_gfx) & g_gfx_locked));
 +    atomic_store(&g_gfx, (atomic_load(&g_gfx) & ~GFX_LIVE) | (gfx & GFX_LIVE));
@@ -8193,7 +8761,7 @@ index d4e05db..e8d5948 100644
              g_stored = s;
              closed();
              return;
-@@ -337,7 +1070,10 @@ void ps4_host_settings_show(void *ns_window, void (*closed)(void)) {
+@@ -337,7 +1133,10 @@ void ps4_host_settings_show(void *ns_window, void (*closed)(void)) {
              return;
          }
          g_stored = s;
@@ -8205,7 +8773,7 @@ index d4e05db..e8d5948 100644
              ask_restart(window, closed);
          } else {
              closed();
-@@ -355,6 +1091,66 @@ int ps4_host_setting_pro_mode(void) {
+@@ -355,6 +1154,81 @@ int ps4_host_setting_pro_mode(void) {
      return g_pro;
  }
  
@@ -8249,6 +8817,21 @@ index d4e05db..e8d5948 100644
 +    return atomic_load(&g_frost);
 +}
 +
++int ps4_host_setting_camera_motion(void) { // local
++    ps4_host_setting_camera_stick(); // loads the settings on the first call
++    return atomic_load(&g_cam_motion);
++}
++
++int ps4_host_setting_camera_control(void) { // local
++    ps4_host_setting_camera_stick(); // loads the settings on the first call
++    return atomic_load(&g_cam_control);
++}
++
++int ps4_host_setting_lens(void) { // local
++    ps4_host_setting_camera_stick(); // loads the settings on the first call
++    return atomic_load(&g_cam_lens);
++}
++
 +int ps4_host_setting_camera_stick(void) {
 +    ps4_host_settings_init();
 +    return atomic_load(&g_invert);
@@ -8272,7 +8855,7 @@ index d4e05db..e8d5948 100644
  int ps4_host_setting_upscale(void) {
      ps4_host_settings_init();
      return atomic_load(&g_upscale);
-@@ -369,3 +1165,13 @@ int ps4_host_setting_vibration(void) {
+@@ -369,3 +1243,13 @@ int ps4_host_setting_vibration(void) {
      ps4_host_settings_init();
      return atomic_load(&g_vibration);
  }
@@ -8286,7 +8869,7 @@ index d4e05db..e8d5948 100644
 +    ps4_host_settings_init();
 +    return atomic_load(&g_nextgame);
 +}
-diff --git a/b/pkg/runtime/modules/libSceSystemService/ps4_settings_layout.h b/pkg/runtime/modules/libSceSystemService/ps4_settings_layout.h
+diff --git a/pkg/runtime/modules/libSceSystemService/ps4_settings_layout.h b/pkg/runtime/modules/libSceSystemService/ps4_settings_layout.h
 new file mode 100644
 index 0000000..f18efd9
 --- /dev/null
@@ -9958,7 +10541,7 @@ index 1c6e77a..d63a979 100644
  PS4_HLE_STUB(sceUserServiceIsKratosPrimaryUser)
  PS4_HLE_STUB(sceUserServiceIsKratosUser)
 diff --git a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
-index b636021..5bf38c0 100644
+index b636021..582fca0 100644
 --- a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
 +++ b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
 @@ -28,23 +28,27 @@ @implementation PS4ScreenDelegate
@@ -10136,7 +10719,7 @@ index b636021..5bf38c0 100644
  static bool is_srgb_format(MTLPixelFormat f) {
      return f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm_sRGB;
  }
-@@ -932,6 +1039,34 @@ static bool screenshot_after_gamma(void) {
+@@ -932,6 +1039,44 @@ static bool screenshot_after_gamma(void) {
      return v == 1;
  }
  
@@ -10144,7 +10727,16 @@ index b636021..5bf38c0 100644
 +// game no GPU time. g_crop_x/y: the part of the frame cut off at each side, in 1/10000 (the FPS counter
 +// moves in by that much).
 +static atomic_int g_crop_x, g_crop_y;
++extern float ps4_nhl24_view_scale, ps4_nhl24_view_want; // ps4_videoout.c
 +static void apply_fill_main(int fill, double fw, double fh) {
++    // local: 3 = MacBook ratio: in a match the camera draws for the window's shape into the same 16:9 pixels (field of view
++    // up, aspect down), then the whole picture is stretched to the window. Players keep their shape and nothing is cut;
++    // the scoreboard and other flat graphics get taller by the same amount.
++    const NSSize w = g_view ? g_view.bounds.size : NSMakeSize(fw, fh);
++    double tall = 1.0;
++    if (fill == 3 && w.width > 0 && w.height > 0) tall = MIN(MAX((16.0 / 9.0) / (w.width / w.height), 1.0), (16.0 / 9.0) / 1.3);
++    ps4_nhl24_view_want = (float)tall;
++    if (fill == 3) fill = ps4_nhl24_view_scale > 1.0f ? 2 : 0;
 +    NSString *g = fill == 1 ? kCAGravityResizeAspectFill : fill == 2 ? kCAGravityResize : kCAGravityResizeAspect;
 +    if (![g_metalLayer.contentsGravity isEqualToString:g]) g_metalLayer.contentsGravity = g;
 +    const NSSize b = g_view ? g_view.bounds.size : NSMakeSize(fw, fh);
@@ -10163,15 +10755,16 @@ index b636021..5bf38c0 100644
 +    static int last = 0;
 +    static unsigned n = 0;
 +    const int fill = ps4_host_setting_fill();
-+    if (fill == last && (!fill || ++n % 30)) return;
-+    last = fill;
++    const int key = fill | (fill == 3 && ps4_nhl24_view_scale > 1.0f ? 8 : 0); // live play began or ended
++    if (key == last && (!fill || ++n % 30)) return;
++    last = key;
 +    dispatch_async(dispatch_get_main_queue(), ^{ apply_fill_main(fill, (double)fw, (double)fh); });
 +}
 +
  // Presenter thread: encodes the presentation of `src` into `cb`: the frame (MetalFX-upscaled if
  // enabled) is copied into the window's drawable, which is presented when `cb` has executed, at
  // least `min_duration` seconds after the previous frame appeared (0 = next refresh). shot_idx
-@@ -941,7 +1076,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
+@@ -941,7 +1086,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
      @autoreleasepool {
          NSUInteger dw = src.width, dh = src.height;
          id<MTLTexture> up = upscale_encode(cb, src, &dw, &dh);
@@ -10180,7 +10773,7 @@ index b636021..5bf38c0 100644
          if ((int)dw != g_width || (int)dh != g_height) {
              g_width = (int)dw;
              g_height = (int)dh;
-@@ -949,6 +1084,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
+@@ -949,6 +1094,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
                  g_metalLayer.drawableSize = CGSizeMake(dw, dh);
              });
          }
@@ -10188,7 +10781,7 @@ index b636021..5bf38c0 100644
          const NSUInteger iw = img.width, ih = img.height;
          const float gamma = current_gamma();
          const float gamma_prm_z = ps4_output_gamma_param(gamma);
-@@ -1039,7 +1175,9 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
+@@ -1039,7 +1185,9 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
                  const NSUInteger tw = drawable.texture.width, th = drawable.texture.height;
                  id<MTLTexture> hud = hud_texture(th);
                  const NSUInteger m = g_hud.font_px / 2;
@@ -10199,7 +10792,7 @@ index b636021..5bf38c0 100644
                      [blit copyFromTexture:hud
                                sourceSlice:0
                                sourceLevel:0
-@@ -1048,7 +1186,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
+@@ -1048,7 +1196,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
                                  toTexture:drawable.texture
                           destinationSlice:0
                           destinationLevel:0
@@ -10208,7 +10801,7 @@ index b636021..5bf38c0 100644
                  }
              }
              [blit endEncoding];
-@@ -1246,6 +1384,7 @@ static void presenter_start(void) {
+@@ -1246,6 +1394,7 @@ static void presenter_start(void) {
          const char *m = getenv("PS4_PRESENT_MODE");
          if (!ps4_present_parse_mode(m, &g_pr.mode))
              fprintf(stderr, "[metal-screen] unknown PS4_PRESENT_MODE=%s (vsync, uncapped, mailbox); using vsync\n", m);
@@ -10216,7 +10809,7 @@ index b636021..5bf38c0 100644
          ps4_pq_init(&g_pr.q, PRESENT_SLOTS, g_pr.mode == PS4_PRESENT_MAILBOX);
          for (int i = 0; i < PRESENT_SLOTS; i++) g_pr.slot[i].shot_idx = -1;
          g_pr.queue = [g_device newCommandQueue];
-@@ -1849,6 +1988,7 @@ static void metal_screen_pump_events_main(void) {
+@@ -1849,6 +1998,7 @@ static void metal_screen_pump_events_main(void) {
              if (event.type == NSEventTypeKeyDown) {
                  // Cmd+Q quits; Escape is the pad's Options button (pause menu).
                  if ((event.modifierFlags & NSEventModifierFlagCommand) && event.keyCode == 12) {
@@ -10224,7 +10817,7 @@ index b636021..5bf38c0 100644
                      ps4_host_quit(0);
                  }
                  if ((event.modifierFlags & NSEventModifierFlagCommand) &&
-@@ -1856,6 +1996,32 @@ static void metal_screen_pump_events_main(void) {
+@@ -1856,6 +2006,32 @@ static void metal_screen_pump_events_main(void) {
                      metal_screen_open_settings();
                      continue;
                  }
@@ -10257,7 +10850,7 @@ index b636021..5bf38c0 100644
                  extern void ps4_pad_handle_key(unsigned short keyCode, int isDown);
                  ps4_pad_handle_key(event.keyCode, 1);
                  extern void ps4_keyboard_handle_key(unsigned short keyCode, int isDown, NSUInteger modifierFlags);
-@@ -1900,6 +2066,7 @@ static void metal_screen_pump_events_main(void) {
+@@ -1900,6 +2076,7 @@ static void metal_screen_pump_events_main(void) {
  
          // Failsafe: if window was closed or hidden and not minimized, exit cleanly
          if (g_inited && g_window && ![g_window isVisible] && ![g_window isMiniaturized]) {
@@ -10266,29 +10859,31 @@ index b636021..5bf38c0 100644
          }
      }
 diff --git a/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c b/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
-index 7b5a45c..3af8100 100644
+index 7b5a45c..e853235 100644
 --- a/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
 +++ b/pkg/runtime/modules/libSceVideoOut/ps4_videoout.c
-@@ -15,6 +15,7 @@ void ps4_gnm_metal_flip_label_released(void) __attribute__((weak));
+@@ -15,6 +15,8 @@ void ps4_gnm_metal_flip_label_released(void) __attribute__((weak));
  #include <string.h>
  #include <pthread.h>
  #include <errno.h>
 +static void nhl24_game_settings(uint8_t *base, uint64_t size);
++static void nhl24_view_tick(void);
  #include <unistd.h>
  #include <sys/mman.h>
  #include <sys/time.h>
-@@ -545,6 +546,10 @@ int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t buff
+@@ -545,6 +547,11 @@ int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t buff
      // thread at any time and takes the locks itself.
      int queued = 0;
      if (ctx && guest_buf_vaddr != 0) {
 +        {
 +            GuestContext *pc = ctx->process_ctx ? ctx->process_ctx : ctx;
 +            nhl24_game_settings(pc->mem_base, pc->mem_size);
++            nhl24_view_tick();
 +        }
          int width = attr.width > 0 ? (int)attr.width : 1920;
          int height = attr.height > 0 ? (int)attr.height : 1080;
          uint32_t pitch_px = attr.pixelPitch > 0 ? attr.pixelPitch : (uint32_t)width;
-@@ -697,16 +702,471 @@ void shim_sceVideoOutGetFlipStatus(GuestContext *ctx) {
+@@ -697,16 +704,500 @@ void shim_sceVideoOutGetFlipStatus(GuestContext *ctx) {
      SHIM_RETURN();
  }
  
@@ -10477,6 +11072,35 @@ index 7b5a45c..3af8100 100644
 +// option Stretch the shapes are right again and more of the rink shows at the top and bottom. The camera setup
 +// (guest 0x5b3aea0, changed in code_1627.s) multiplies its letterbox scale by this: field of view up, aspect down.
 +float ps4_nhl24_view_scale = 1.0f;
++float ps4_nhl24_view_want = 1.0f; // "Taller view": how much taller the window is than 16:9 (ps4_metal_screen.m); 1 = off
++int ps4_nhl24_paused;             // the pause menu is up (ps4_pad.m)
++
++// The taller view lasts the whole match (play, face-offs, replays, cutscenes), so the picture does not change size on the
++// way: it is on while the game has a gameplay camera in use, which menus do not. The pause menu of the 24mac camera is the
++// usual 16:9 (the game's own camera gives no pause signal, so there it keeps the match's size).
++static void nhl24_view_tick(void) {
++    static uint64_t since, last_match;
++    if (getenv("PS4_VIEW_ASPECT")) return; // the test switch decides
++    int match = 0;
++    const uint64_t mgr = ps4_nhl24_view_want > 1.0f ? gs_u64(0xba27070) : 0;
++    if (mgr && gs_u64(mgr) == 0xa5d6118) {
++        int32_t use = 0;
++        gs_read(mgr + 0x84c, &use, 4);
++        match = (use >= 1 && use <= 6) || use == 8 || (use >= 11 && use <= 19);
++    }
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (match) {
++        if (!since) since = now;
++        last_match = now;
++    } else if (now - last_match > 1000000000ull) since = 0; // a camera change may show none for a moment
++    const int on = since && now - since >= 250000000ull && !ps4_nhl24_paused && ps4_nhl24_view_want > 1.0f;
++    const float next = on ? ps4_nhl24_view_want : 1.0f;
++    if (next != ps4_nhl24_view_scale) {
++        static int told;
++        if (told++ < 100) fprintf(stderr, "[view] taller view %s (%.4f)\n", on ? "on" : "off", next);
++        ps4_nhl24_view_scale = next;
++    }
++}
 +
 +// Test: PS4_GAMEPLAY_CAMERA=6 asks the game's camera manager for this gameplay camera (6 = Be A Pro) the way its own settings
 +// screen does: the camera at +0x848 and the request flag at +0x890. Face-offs, replays and cutscenes have their own slot
@@ -10797,3 +11421,95 @@ index 952be80..eb0d098 100644
  void shim_sceLibcHeapGetTraceInfo(GuestContext *ctx);
  void shim_Need_sceLibcInternal(GuestContext *ctx);
  void shim_sigreturn(GuestContext *ctx);
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_nhl24_lens.h b/pkg/runtime/modules/libSceGnmDriver/ps4_nhl24_lens.h
+new file mode 100644
+index 0000000..e4eb9d5
+--- /dev/null
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_nhl24_lens.h
+@@ -0,0 +1,32 @@
++// local: 24mac: "Lens bend" for first person (Settings > Camera). A Panini projection of the 3D picture: a wide field of view
++// without players being stretched toward the sides. The left and right edges and the corners stay where they are, the
++// top and bottom of the middle are trimmed. p = (tan of half the width angle, tan of half the height angle, strength d,
++// x of the right edge after the bend).
++#ifndef PS4_NHL24_LENS_H
++#define PS4_NHL24_LENS_H
++#include <math.h>
++
++static const char *const kNhl24LensMsl =
++    "#include <metal_stdlib>\n"
++    "using namespace metal;\n"
++    "kernel void nhl24_lens(texture2d<float, access::sample> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]],\n"
++    "                       constant float4& p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {\n"
++    "  constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
++    "  const float2 o = (float2(g) + 0.5) / float2(dst.get_width(), dst.get_height()) * 2.0 - 1.0;\n"
++    "  const float th = p.x, tv = p.y, d = p.z;\n"
++    "  const float px = o.x * p.w, py = o.y * p.w * tv / th;\n"
++    "  const float k = px * px / ((d + 1.0) * (d + 1.0));\n"
++    "  const float c = (-k * d + sqrt(max(k * k * d * d - (k + 1.0) * (k * d * d - 1.0), 0.0))) / (k + 1.0);\n"
++    "  const float S = (d + 1.0) / (d + c);\n"
++    "  const float phi = atan2(px, S * c);\n"
++    "  const float2 from = float2(tan(phi) / th, py / S / cos(phi) / tv);\n"
++    "  dst.write(src.sample(s, from * 0.5 + 0.5), g);\n"
++    "}\n";
++
++// level 1..3 (mild, medium, strong); vfov: the height angle of the game's picture in radians, which is 16:9
++static inline void ps4_nhl24_lens_params(int level, float vfov, float p[4]) {
++  const float d = level == 1 ? 0.35f : level == 2 ? 0.65f : 1.0f;
++  const float tv = tanf(vfov * 0.5f), th = tv * 16.0f / 9.0f, a = atanf(th);
++  p[0] = th, p[1] = tv, p[2] = d, p[3] = (d + 1) * sinf(a) / (d + cosf(a));
++}
++#endif
+diff --git a/pkg/runtime/modules/libScePad/ps4_nhl24_motion.h b/pkg/runtime/modules/libScePad/ps4_nhl24_motion.h
+new file mode 100644
+index 0000000..091b4f6
+--- /dev/null
++++ b/pkg/runtime/modules/libScePad/ps4_nhl24_motion.h
+@@ -0,0 +1,24 @@
++// local: 24mac: turns the camera with a controller's gyro or touch pad (Settings > Camera, "Extra camera control").
++#ifndef PS4_NHL24_MOTION_H
++#define PS4_NHL24_MOTION_H
++#include <math.h>
++
++typedef struct { int down; float x; } Ps4Nhl24Swipe; // the finger at the last read
++
++// How far to turn this read, in radians, positive = to the right. mode: 1 gyro, 2 touch pad.
++// yaw_rate: rad/s around the controller's up axis, positive = turned to the left. finger_x, finger_y: -1..1, (0, 0) = no finger.
++static inline float ps4_nhl24_extra_turn(Ps4Nhl24Swipe *s, int mode, float yaw_rate, float finger_x, float finger_y, float dt) {
++  float turn = 0;
++  const int down = finger_x != 0 || finger_y != 0;
++  if (mode == 1) {
++    const float still = 0.05f; // about 3 degrees a second: a resting controller must not creep
++    const float rate = fabsf(yaw_rate) - still;
++    if (rate > 0) turn = -copysignf(rate, yaw_rate) * 3.0f * dt; // a quarter turn of the hands: three quarters for the camera
++  } else if (mode == 2 && down && s->down && fabsf(finger_x - s->x) < 0.7f) { // a jump is a new finger, not a swipe
++    turn = (finger_x - s->x) * 2.35f; // the whole width of the pad: about 270 degrees
++  }
++  s->down = down;
++  s->x = finger_x;
++  return turn;
++}
++#endif
+diff --git a/pkg/emitter/nhl24asm/taller_view_area.s b/pkg/emitter/nhl24asm/taller_view_area.s
+new file mode 100644
+index 0000000..a1e6dce
+--- /dev/null
++++ b/pkg/emitter/nhl24asm/taller_view_area.s
+@@ -0,0 +1,7 @@
++    // local: 24mac taller view: the game also sizes its drawing area by the letterbox scale. Take our part out again
++    // here, so the field of view and aspect change but the picture still fills the whole frame (no black strip).
++    adrp x16, _ps4_nhl24_view_scale@PAGE
++    ldr s16, [x16, _ps4_nhl24_view_scale@PAGEOFF]
++    dup v16.4s, v16.s[0]
++    fdiv v0.4s, v0.4s, v16.4s
++    movi v16.16b, #0
+diff --git a/pkg/emitter/nhl24asm/taller_view_height.s b/pkg/emitter/nhl24asm/taller_view_height.s
+new file mode 100644
+index 0000000..563adeb
+--- /dev/null
++++ b/pkg/emitter/nhl24asm/taller_view_height.s
+@@ -0,0 +1,5 @@
++    // local: 24mac taller view: here the game shortens the drawing height by the letterbox scale (the black strip at the
++    // bottom). Our part is taken out of the divisor.
++    adrp x16, _ps4_nhl24_view_scale@PAGE
++    ldr s16, [x16, _ps4_nhl24_view_scale@PAGEOFF]
++    fdiv s30, s30, s16

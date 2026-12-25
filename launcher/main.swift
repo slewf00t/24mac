@@ -1736,6 +1736,8 @@ struct ReadyView: View {
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(g).textSelection(.enabled)
                 }
             }
+            Text("This game folder will not be modified. 24mac only reads it.")
+                .font(.caption).foregroundStyle(.secondary)
             Divider()
             HStack {
                 Menu {
