@@ -1525,16 +1525,16 @@ index 7b0a2cf..f48bb70 100644
              const char *ext = name + 7;
              if (strncmp(ext, ".ESFM", 6) != 0 && strncmp(ext, ".SFM", 5) != 0) continue;
 diff --git a/pkg/runtime/core/ps4_settings_file.c b/pkg/runtime/core/ps4_settings_file.c
-index e5acfec..adcd97d 100644
+index e5acfec..afe919c 100644
 --- a/pkg/runtime/core/ps4_settings_file.c
 +++ b/pkg/runtime/core/ps4_settings_file.c
-@@ -7,20 +7,70 @@
+@@ -7,20 +7,71 @@
  
  #define SETTINGS_FILE_MAX (64 * 1024)
  
 -static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "metal"};
 -#define NOWNED 6
-+static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face", "metal", "sharpen", "nextgame", "mailbox", "fill", "camera", "cam_x", "cam_y", "cam_ud", "cam_speed", "cam_fov", "cam_dist", "cam_new", "cam_rel", "cam_two", "cam_head", "cam_motion", "cam_control", "cam_lens", "frostbite", "framegen", "preset", "custom1", "custom2", "custom3", "name1", "name2", "name3"};
++static const char *const kOwned[] = {"lang", "pro", "upscale", "hud", "vibration", "swap_face", "metal", "sharpen", "nextgame", "mailbox", "fill", "camera", "cam_x", "cam_y", "cam_ud", "cam_speed", "cam_fov", "cam_dist", "cam_new", "cam_rel", "cam_two", "cam_head", "cam_motion", "cam_control", "cam_lens", "frostbite", "framegen", "lowmem", "preset", "custom1", "custom2", "custom3", "name1", "name2", "name3"};
 +#define NOWNED ((int)(sizeof(kOwned) / sizeof(kOwned[0])))
 +
 +static int custom_bits(int v) { return v >= 0 && v <= PS4_GFX_ALL && (v & PS4_GFX_RES) != PS4_GFX_RES ? v : -1; }
@@ -1590,8 +1590,9 @@ index e5acfec..adcd97d 100644
 +    case 24: return s->cam_lens >= 0 && s->cam_lens <= 3 ? s->cam_lens : 0;
 +    case 25: return s->frostbite & 0x3fff;
 +    case 26: return s->framegen != 0;
-+    case 27: return s->preset >= 0 && s->preset < PS4_PRESET_COUNT ? s->preset : 0;
-+    default: return custom_bits(s->custom[k - 28]);
++    case 27: return s->lowmem >= 0 && s->lowmem <= 2 ? s->lowmem : 0;
++    case 28: return s->preset >= 0 && s->preset < PS4_PRESET_COUNT ? s->preset : 0;
++    default: return custom_bits(s->custom[k - 29]);
      }
  }
  
@@ -1603,7 +1604,7 @@ index e5acfec..adcd97d 100644
  // The index in kOwned of the line's key (the text before '='), or -1.
  static int owned_key(const char *line, size_t len) {
      const char *eq = memchr(line, '=', len);
-@@ -36,16 +86,45 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s) {
+@@ -36,16 +87,46 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s) {
      FILE *f = fopen(path, "r");
      if (!f) return false;
      s->metal = 0;
@@ -1645,12 +1646,13 @@ index e5acfec..adcd97d 100644
 +        else if (!strcmp(key, "preset")) s->preset = v >= 0 && v < PS4_PRESET_COUNT ? v : 0;
 +        else if (!strncmp(key, "custom", 6) && key[6] >= '1' && key[6] <= '3' && !key[7]) s->custom[key[6] - '1'] = custom_bits(v);
 +        else if (!strcmp(key, "framegen")) s->framegen = v != 0;
++        else if (!strcmp(key, "lowmem")) s->lowmem = v >= 0 && v <= 2 ? v : 0;
 +        else if (!strcmp(key, "mailbox")) s->mailbox = v != 0;
 +        else if (!strcmp(key, "sharpen")) s->sharpen = v >= 0 && v <= 3 ? v : 0;
          else if (!strcmp(key, "metal")) s->metal = (v == 3 || v == 4) ? v : 0;
      }
      fclose(f);
-@@ -80,12 +159,12 @@ bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s) {
+@@ -80,12 +161,12 @@ bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s) {
              fwrite(line, 1, len, out);
              fputc('\n', out);
          } else if (!written[k]) {
@@ -1665,7 +1667,7 @@ index e5acfec..adcd97d 100644
      }
      bool ok = fflush(out) == 0 && fsync(fileno(out)) == 0;
      ok = fclose(out) == 0 && ok;
-@@ -108,3 +187,15 @@ bool ps4_settings_file_load(const char *dir, const char *key, const char *base,
+@@ -108,3 +189,15 @@ bool ps4_settings_file_load(const char *dir, const char *key, const char *base,
      fclose(f);
      return false;
  }
@@ -1682,10 +1684,10 @@ index e5acfec..adcd97d 100644
 +    return 0;
 +}
 diff --git a/pkg/runtime/core/ps4_settings_file.h b/pkg/runtime/core/ps4_settings_file.h
-index 6ecbd5c..6466563 100644
+index 6ecbd5c..343982c 100644
 --- a/pkg/runtime/core/ps4_settings_file.h
 +++ b/pkg/runtime/core/ps4_settings_file.h
-@@ -9,13 +9,55 @@
+@@ -9,13 +9,56 @@
  extern "C" {
  #endif
  
@@ -1739,11 +1741,12 @@ index 6ecbd5c..6466563 100644
 +    int cam_new; // local: camera reset when you get control of another player: 0 keep the view, 1 the game's view, 2 face the skating direction
 +    int cam_fov; // local: field of view 0 normal, 1 narrower, 2 a little wider, 3 wider, 4 widest
 +    int framegen; // local: MetalFX frame generation, 0 or 1; applies at startup
++    int lowmem;  // local: low-memory mode 0 auto (8 GB Macs), 1 on, 2 off; play.sh reads it at startup
 +    int metal;   // renderer backend 3 or 4; 0 when the file has none (automatic). The settings window sets it.
  } Ps4SettingsFile;
  
  // Reads path into s. lang, pro, upscale, hud and vibration keep their value in s when the file lacks them;
-@@ -28,6 +70,13 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s);
+@@ -28,6 +71,13 @@ bool ps4_settings_file_read(const char *path, Ps4SettingsFile *s);
  // file in the same directory, then rename). Returns false on an I/O error or a file over 64 KiB.
  bool ps4_settings_file_write(const char *path, const Ps4SettingsFile *s);
  
@@ -6156,7 +6159,7 @@ index ac07529..d21ae2f 100644
  }
  
 diff --git a/pkg/runtime/modules/libSceSystemService/ps4_settings.m b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
-index c12a48e..1ea4c43 100644
+index c12a48e..712f73c 100644
 --- a/pkg/runtime/modules/libSceSystemService/ps4_settings.m
 +++ b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
 @@ -4,13 +4,14 @@
@@ -6220,7 +6223,7 @@ index c12a48e..1ea4c43 100644
  
  static bool env_set(const char *name) {
      const char *e = getenv(name);
-@@ -132,16 +154,214 @@ static bool save_settings(const Ps4SettingsFile *s) {
+@@ -132,16 +154,216 @@ static bool save_settings(const Ps4SettingsFile *s) {
      return alert;
  }
  
@@ -6235,6 +6238,7 @@ index c12a48e..1ea4c43 100644
 +@property(nonatomic) NSPopUpButton *metal; // tags 3 and 4
 +@property(nonatomic) NSPopUpButton *sharpen; // tags 0..3
 +@property(nonatomic) NSButton *pro, *upscale, *hud, *vibration, *swap_face, *nextgame, *remember, *framegen;
++@property(nonatomic) NSPopUpButton *lowmem;
 +@property(nonatomic) NSPopUpButton *fill; // local: tags 0..2
 +@property(nonatomic) NSPopUpButton *camera, *follow, *cam_x, *cam_y, *cam_ud, *cam_speed, *cam_fov, *cam_dist, *cam_new, *cam_rel, *cam_two, *cam_head, *cam_motion, *cam_control, *cam_lens; // local: tags 0..2, and 0 (normal) and 1 (inverted)
 +@property(nonatomic) NSPopUpButton *mailbox; // local: tags 0 (default) and 1
@@ -6376,6 +6380,7 @@ index c12a48e..1ea4c43 100644
 +        case 5: for (NSPopUpButton *b in @[self.res,self.fill,self.sharpen,self.mailbox]) if (b.enabled) [b selectItemWithTag:0];
 +            if (!g_locked.hud) self.hud.state=1;
 +            self.framegen.state=0;
++            [self.lowmem selectItemWithTag:0];
 +            // fall through: the Main tab also holds language, renderer and Pro mode
 +        case 6: if (!g_locked.pro) self.pro.state=1;
 +            if (self.metal.enabled) [self.metal selectItemWithTag:3]; break;
@@ -6439,7 +6444,7 @@ index c12a48e..1ea4c43 100644
  static NSButton *checkbox(Ps4SettingsText id, bool on, bool locked) {
      NSButton *b = [NSButton checkboxWithTitle:text(id) target:nil action:nil];
      b.state = on ? NSControlStateValueOn : NSControlStateValueOff;
-@@ -149,6 +369,120 @@ @implementation PS4SettingsForm
+@@ -149,6 +371,120 @@ @implementation PS4SettingsForm
      return b;
  }
  
@@ -6560,7 +6565,7 @@ index c12a48e..1ea4c43 100644
  // The settings window showing s; in_game adds what only applies while the game runs.
  static PS4SettingsForm *make_form(const Ps4SettingsFile *s, bool in_game) {
      PS4SettingsForm *f = [[PS4SettingsForm alloc] init];
-@@ -169,32 +503,319 @@ @implementation PS4SettingsForm
+@@ -169,32 +505,325 @@ @implementation PS4SettingsForm
      f.lang.enabled = !g_locked.lang;
      f.lang.accessibilityLabel = text(ST_LANGUAGE);
  
@@ -6633,6 +6638,12 @@ index c12a48e..1ea4c43 100644
 +    f.framegen.toolTip = @"Adds an in-between picture when a frame is late. It adds work for the graphics chip and a little input delay, so it can lower frame rate. Leave it off unless you want to try it. Needs macOS 26. While it is on, Frame sync is Vsync. Changes after a restart.";
 +    f.swap_face = checkbox(ST_SWAP_FACE, s->swap_face, g_locked.swap_face);
 +    f.nextgame = checkbox(ST_NEXTGAME, s->nextgame, g_locked.nextgame);
++    f.lowmem = [NSPopUpButton new]; // local
++    [f.lowmem addItemsWithTitles:@[@"Auto: 8 GB Macs only (default)", @"On", @"Off"]];
++    for (NSInteger i = 0; i < f.lowmem.numberOfItems; i++) [f.lowmem itemAtIndex:i].tag = i;
++    [f.lowmem selectItemWithTag:s->lowmem >= 0 && s->lowmem <= 2 ? s->lowmem : 0];
++    f.lowmem.accessibilityLabel = @"Low memory mode:";
++    f.lowmem.toolTip = @"Makes the game hold on to less memory, for Macs with 8 GB. It does not add frame rate and can cause some stutter. Applies the next time you start the game.";
 +    f.mailbox = choice(@"Frame sync:", @"Vsync, up to 60 fps (default)", @"Mailbox: no limit", s->mailbox, g_locked.mailbox);
 +    f.camera = choice(@"Camera:", @"The game's own (default)", @"BAP Fixed in Every Mode", s->camera == 1, g_locked.camera);
 +    [f.camera addItemWithTitle:@"IMMERSIVE 3RD PERSON"];
@@ -6853,7 +6864,7 @@ index c12a48e..1ea4c43 100644
 +        row(text(ST_FILL),f.fill),
 +        intro(@"MacBook ratio: in a match, more ice and a fuller screen. Nothing is cut off; the scoreboard and graphics look slightly taller. Menus stay 16:9."), // local
 +        row(@"Output resolution",f.res),row(text(ST_SHARPEN),f.sharpen),
-+        row(@"Frame sync",f.mailbox),row(nil,f.hud),row(nil,f.framegen),
++        row(@"Frame sync",f.mailbox),row(nil,f.hud),row(nil,f.framegen),row(@"Low memory mode",f.lowmem),
 +        row(text(ST_LANGUAGE),f.lang),row(text(ST_RENDERER),f.metal),row(nil,f.pro),reset(5)])];
 +    [rows insertObject:intro(@"Choose how the game draws each frame before scaling it for your screen. Lower render resolution or reduce detail to improve frame rate.") atIndex:0];
 +    [rows addObject:reset(4)];
@@ -6897,7 +6908,7 @@ index c12a48e..1ea4c43 100644
      const NSSize size = stack.fittingSize;
      stack.frame = NSMakeRect(0, 0, MAX(size.width, 300), size.height);
      f.alert.accessoryView = stack;
-@@ -210,10 +831,39 @@ @implementation PS4SettingsForm
+@@ -210,10 +839,40 @@ @implementation PS4SettingsForm
  static void read_form(PS4SettingsForm *f, Ps4SettingsFile *s) {
      if (!g_locked.lang) s->lang = (int)f.lang.selectedTag;
      if (!g_locked.pro) s->pro = f.pro.state == NSControlStateValueOn;
@@ -6909,6 +6920,7 @@ index c12a48e..1ea4c43 100644
      if (!g_locked.vibration) s->vibration = f.vibration.state == NSControlStateValueOn;
 +    if (!g_locked.swap_face) s->swap_face = f.swap_face.state == NSControlStateValueOn;
 +    s->framegen = f.framegen.state == NSControlStateValueOn;
++    s->lowmem = (int)f.lowmem.selectedTag;
 +    if (!g_locked.preset) {
 +        s->preset = (int)f.preset.selectedTag;
 +        for (int i = 0; i < PS4_CUSTOM_COUNT; i++) {
@@ -6938,7 +6950,7 @@ index c12a48e..1ea4c43 100644
  }
  
  // What the form shows: the stored choice, and the value in use for an option the environment sets.
-@@ -222,9 +872,15 @@ static Ps4SettingsFile shown_settings(const Ps4SettingsFile *stored) {
+@@ -222,9 +881,15 @@ static Ps4SettingsFile shown_settings(const Ps4SettingsFile *stored) {
      if (g_locked.lang) s.lang = g_lang;
      if (g_locked.pro) s.pro = g_pro;
      if (g_locked.metal) s.metal = g_metal;
@@ -6954,7 +6966,7 @@ index c12a48e..1ea4c43 100644
      return s;
  }
  
-@@ -235,12 +891,23 @@ static void show_startup_dialog(Ps4SettingsFile *s) {
+@@ -235,12 +900,23 @@ static void show_startup_dialog(Ps4SettingsFile *s) {
          const Ps4SettingsFile shown = shown_settings(s);
          PS4SettingsForm *f = make_form(&shown, false);
          [NSApp activateIgnoringOtherApps:YES];
@@ -6979,7 +6991,7 @@ index c12a48e..1ea4c43 100644
  void ps4_host_settings_init(void) {
      if (g_settings_ready) return;
      char dir[1500], key[256], base[256];
-@@ -249,26 +916,80 @@ void ps4_host_settings_init(void) {
+@@ -249,26 +925,80 @@ void ps4_host_settings_init(void) {
      if (!ps4_game_key_for_root(NULL, ps4_vfs_get_app_root(), base, sizeof(base))) snprintf(base, sizeof(base), "default");
      Ps4SettingsFile s = g_stored;
      const bool stored = ps4_settings_file_load(dir, key, base, &s);
@@ -7065,7 +7077,7 @@ index c12a48e..1ea4c43 100644
      if ((!stored || option_held) && ps4_host_settings_available() && !getenv("PS4_LANG")) {
          if ([NSThread isMainThread]) {
              show_startup_dialog(&s);
-@@ -281,14 +1002,45 @@ void ps4_host_settings_init(void) {
+@@ -281,14 +1011,45 @@ void ps4_host_settings_init(void) {
      g_stored = s;
      if (!g_locked.lang) g_lang = s.lang;
      if (!g_locked.pro) g_pro = s.pro;
@@ -7116,7 +7128,7 @@ index c12a48e..1ea4c43 100644
  }
  
  bool ps4_host_settings_available(void) { return getenv("PS4_NO_DIALOGS") == NULL; }
-@@ -322,26 +1074,58 @@ static void ask_restart(NSWindow *window, void (*closed)(void)) {
+@@ -322,26 +1083,58 @@ static void ask_restart(NSWindow *window, void (*closed)(void)) {
      });
  }
  
@@ -7179,7 +7191,7 @@ index c12a48e..1ea4c43 100644
              g_stored = s;
              closed();
              return;
-@@ -354,7 +1138,10 @@ void ps4_host_settings_show(void *ns_window, void (*closed)(void)) {
+@@ -354,7 +1147,10 @@ void ps4_host_settings_show(void *ns_window, void (*closed)(void)) {
              return;
          }
          g_stored = s;
@@ -7191,7 +7203,7 @@ index c12a48e..1ea4c43 100644
              ask_restart(window, closed);
          } else {
              closed();
-@@ -372,9 +1159,79 @@ int ps4_host_setting_pro_mode(void) {
+@@ -372,9 +1168,79 @@ int ps4_host_setting_pro_mode(void) {
      return g_pro;
  }
  
@@ -7273,7 +7285,7 @@ index c12a48e..1ea4c43 100644
  }
  
  int ps4_host_setting_metal(void) {
-@@ -382,6 +1239,11 @@ int ps4_host_setting_metal(void) {
+@@ -382,6 +1248,11 @@ int ps4_host_setting_metal(void) {
      return g_metal;
  }
  
@@ -7285,7 +7297,7 @@ index c12a48e..1ea4c43 100644
  int ps4_host_setting_hud(void) {
      ps4_host_settings_init();
      return atomic_load(&g_hud);
-@@ -391,3 +1253,13 @@ int ps4_host_setting_vibration(void) {
+@@ -391,3 +1262,13 @@ int ps4_host_setting_vibration(void) {
      ps4_host_settings_init();
      return atomic_load(&g_vibration);
  }

@@ -1,3 +1,13 @@
+24mac 26.12.27 r2 (2026-12-27)
+New
+- Low memory mode (Settings, Main): makes the game hold on to less
+  memory. "Auto" turns it on only on 8 GB Macs. It does not add frame
+  rate, and it can cause some stutter or picture glitches. Choose "Off"
+  if you see any.
+- FPS HUD now also shows graphics time, memory and heat.
+After updating
+- The game is rebuilt once (about 10 minutes).
+
 24mac 26.12.27 r1 (2026-12-27)
 Faster and cooler
 - A newer engine (the latest PS4Recomp): about 7% quicker frames and
