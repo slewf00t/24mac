@@ -7,6 +7,7 @@ No Homebrew or Terminal needed, and nothing is downloaded.
 
 What works: menus, full games with goals, celebrations and replays, around 60 fps at 1080p.
 
+New in 26.12.27 r1: a newer version of the engine (PS4Recomp), with quicker frames and less processor work, so the Mac runs cooler. Play Now picks a random NHL opponent. The first start after updating rebuilds the game (about 10 minutes) and then shows "preparing shaders" once.
 New in 26.12.20 r1: the Immersive 3rd Person camera (you turn the view yourself with X and B), a 2nd Camera Toggle, a Frostbite tab in Settings, and a Version menu in the 24mac window to go back to an older version or delete old ones. Earlier: camera options, instant settings and graphics presets. Normal is the game as before; Balanced (810p) and Lofi (720p) trade looks
 for fps on slower Macs (both beta); Custom keeps your own setups, with names. All settings can be opened before the
 game starts, "Frostbite Settings" shows the settings inside the game's engine, and there are new options for
@@ -142,8 +143,8 @@ Play 24mac.command        double-click launcher (Terminal alternative to the app
 engine/                   the ready-built recompiler: ps4-recomp (PS4Recomp with the NHL 24 fixes),
                           ninja, and static FreeType 2.15.0 and FFmpeg 9.1 libraries it links in
 source/                   the source code of everything in engine/ and the licenses:
-  PS4Recomp-nhl24-source.tar.xz   PS4Recomp 46d91a0 with the NHL 24 fixes applied (GPL-2.0)
-  ps4recomp-nhl24.patch           the NHL 24 fixes alone, as a diff against PS4Recomp 46d91a0
+  PS4Recomp-nhl24-source.tar.xz   PS4Recomp 67e3bc3 with the NHL 24 fixes applied (GPL-2.0)
+  ps4recomp-nhl24.patch           the NHL 24 fixes alone, as a diff against PS4Recomp 67e3bc3
   ffmpeg-9.1.tar.xz, freetype-2.15.0.tar.xz, ninja-1.13.2.tar.gz   unmodified upstream sources
   BUILDING.txt                    how engine/ was built from these
   app/                            24mac.app's source (main.swift) and build-app.sh

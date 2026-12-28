@@ -1,3 +1,24 @@
+24mac 26.12.27 r1 (2026-12-27)
+Faster and cooler
+- A newer engine (the latest PS4Recomp): about 7% quicker frames and
+  15% less drawing work in test games.
+- About 20% less processor work while the game waits, so the Mac
+  runs cooler.
+New
+- Play Now picks a random NHL team as your opponent.
+- Frostbite tab: "Ice reflections" turns off the mirror image in the
+  ice for more speed.
+- "Ice shine" is the new name of the old reflections option on the
+  Graphics tab.
+- Frame generation (experimental, off). It rarely helps on a
+  fanless Mac.
+Fixed
+- A crash caused by two parts of the game getting the same memory.
+- The Main tab's reset button no longer clears the Frostbite ticks.
+After updating
+- The game is rebuilt once (about 10 minutes), then shows
+  "preparing shaders" on the first start.
+
 24mac 26.12.25 r1 (2026-12-25)
 Fixed
 - A freeze that could happen after about 20 to 30 minutes of play:

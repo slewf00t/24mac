@@ -115,6 +115,9 @@ echo "ok: $GAME (version $V)"
 pgrep -f 'MacOS/eboot$' >/dev/null && fail "the game is running: quit it first."
 # build files from another game folder (or a build that was never finished) are not reused
 if [ -d build ] && { [ ! -f .game-folder ] || [ "$(cat .game-folder)" != "$GAME" ]; }; then rm -rf build; fi
+# a different engine starts from a clean build folder: old build files are never mixed with a new engine
+TOOL_ID=$(shasum -a 256 "$TOOL" | cut -d' ' -f1)
+if [ -d build ] && [ "$(cat build/.tool-id 2>/dev/null)" != "$TOOL_ID" ]; then rm -rf build; fi
 if [ -d build ]; then
   say "Recompiling NHL 24 for this Mac (an update: usually about a minute, up to 10; your game files are only read)"
 else
@@ -122,6 +125,7 @@ else
 fi
 PATH="$TOOL_PATH" "$TOOL" build "$GAME" -o build >>"$LOG" 2>&1 \
   || fail "recompiling the game failed (last lines of setup.log:)$(echo; tail -15 "$LOG")"
+echo "$TOOL_ID" > build/.tool-id
 rm -rf eboot.app && cp -R build/eboot.app eboot.app
 xattr -dr com.apple.quarantine eboot.app 2>/dev/null || true
 # build/ (7-8 GB) is kept so that updates only rebuild what changed: CLEAN_BUILD=1 deletes it
